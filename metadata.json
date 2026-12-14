@@ -1,0 +1,6 @@
+{
+  "name": "Простой Помощник — обмен с ChatGPT и настройка UE 5.8",
+  "description": "Быстрое подключение проекта к ChatGPT в 3 шага, безопасный просмотр патчей и генератор 1-клик комплекта для Windows и Unreal Engine 5.8.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

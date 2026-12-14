@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+settings.json
+build.lock
+_AIAgent/
+__pycache__/
+*.pyc
+UE_AI_Agent_Windows.zip
