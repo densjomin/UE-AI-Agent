@@ -1559,6 +1559,28 @@ class EpicMcpChannelTests(unittest.TestCase):
                 bridge.on_slate_post_tick(0.016)
                 self.assertTrue(ev_c.is_set())
                 self.assertEqual(executed, ["fast_tool", "ue_capture_viewport", "fast_tool"])
+
+                # 3. Reentrancy guard: nested on_slate_post_tick during asset import/save is skipped and in_step resets on error
+                nested_calls: list[bool] = []
+
+                def reentrant_tool(_proj_root, _args):
+                    nested_calls.append(bool(bridge._TICK_STATE.get("in_step")))
+                    bridge.on_slate_post_tick(0.016)
+                    raise RuntimeError("simulated asset error")
+
+                bridge._TOOL_HANDLERS["reentrant_tool"] = reentrant_tool
+                executed.clear()
+                ev_r1, ev_r2 = threading.Event(), threading.Event()
+                bridge._TASK_QUEUE.put({"kind": "call-tool", "name": "reentrant_tool", "arguments": {}, "done_event": ev_r1})
+                bridge._TASK_QUEUE.put({"kind": "call-tool", "name": "fast_tool", "arguments": {}, "done_event": ev_r2})
+
+                bridge.on_slate_post_tick(0.016)
+                self.assertEqual(nested_calls, [True])
+                self.assertFalse(bridge._TICK_STATE.get("in_step"))
+                self.assertTrue(ev_r1.is_set())
+                self.assertTrue(ev_r2.is_set())
+                # fast_tool ran only once in the outer batch, not re-entrantly inside reentrant_tool
+                self.assertEqual(executed, ["fast_tool"])
             finally:
                 bridge._SERVER_STATE["project_root"] = orig_proj
                 bridge._TOOL_HANDLERS.clear()
@@ -2010,6 +2032,210 @@ class OptimizationAndSecurityTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_project_memory_docs_templates_context_and_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "MyGame"
+            proj.mkdir(parents=True)
+            (proj / "MyGame.uproject").write_text('{"FileVersion": 3}', encoding="utf-8")
+
+            # Custom AGENTS.md already exists and must NOT be overwritten
+            custom_agents = "# Custom AGENTS\nKeep me intact\n"
+            (proj / "AGENTS.md").write_text(custom_agents, encoding="utf-8")
+
+            created = agent.ensure_project_memory_docs(proj, "MyGame")
+            self.assertEqual(created, ["Docs/Словарь_имен.md", "Docs/Выжимка_чата.md"])
+            self.assertEqual((proj / "AGENTS.md").read_text(encoding="utf-8"), custom_agents)
+            self.assertIn("Словарь имён проекта", (proj / "Docs" / "Словарь_имен.md").read_text(encoding="utf-8"))
+            summary_txt = (proj / "Docs" / "Выжимка_чата.md").read_text(encoding="utf-8")
+            self.assertIn("Открытые вопросы и долги", summary_txt)
+            self.assertIn("MyGame", summary_txt)
+
+            # Second call is idempotent
+            self.assertEqual(agent.ensure_project_memory_docs(proj, "MyGame"), [])
+
+            # Alphabetically earlier large doc must not displace memory docs under tight context budget
+            (proj / "Docs" / "AAA_LargeDoc.md").write_text("X" * 3000, encoding="utf-8")
+            snips = agent.collect_safe_context(proj, max_total_chars=2600)
+            joined = "\n".join(snips)
+            self.assertIn("FILE: AGENTS.md", joined)
+            self.assertIn("FILE: Docs/Словарь_имен.md", joined)
+            self.assertIn("FILE: Docs/Выжимка_чата.md", joined)
+            self.assertEqual(joined.count("FILE: Docs/Словарь_имен.md"), 1)
+
+            # MCP compact context must include Docs/Словарь_имен.md alongside AGENTS.md and Docs/Выжимка_чата.md
+            mcp_ctx = agent.build_compact_mcp_context(proj)
+            self.assertIn("=== AGENTS.md ===", mcp_ctx)
+            self.assertIn("=== Docs/Словарь_имен.md ===", mcp_ctx)
+            self.assertIn("=== Docs/Выжимка_чата.md ===", mcp_ctx)
+
+            # Snapshot includes all memory docs and updated manifest instructions
+            import zipfile
+
+            snap_path, _count = agent.create_chat_snapshot(proj)
+            with zipfile.ZipFile(snap_path, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("AGENTS.md", names)
+                self.assertIn("Docs/Словарь_имен.md", names)
+                self.assertIn("Docs/Выжимка_чата.md", names)
+                manifest = zf.read("00_ПРОВЕРЬ_ПЕРЕД_ОТПРАВКОЙ.txt").decode("utf-8")
+                self.assertIn("Docs/Словарь_имен.md", manifest)
+                self.assertIn("Docs/Выжимка_чата.md", manifest)
+
+    def test_ue58_rules_integrated_in_plan_code_and_mcp_prompts(self):
+        plan_sys = agent.build_chat_system_instruction("plan", has_url_pages=False)
+        for token in (
+            "AGENTS.md",
+            "Docs/Словарь_имен.md",
+            "Docs/Выжимка_чата.md",
+            "Дорожная карта",
+            "Вариант А",
+            "Вариант Б",
+            "Открытые вопросы и долги",
+            "Проверка «пустых зон»",
+            "UnrealEditor.exe",
+        ):
+            self.assertIn(token, plan_sys)
+        self.assertIn("КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО менять или создавать код", plan_sys)
+
+        code_sys = agent.build_chat_system_instruction("code", has_url_pages=True)
+        for token in (
+            "ПОЛНОЕ итоговое содержимое",
+            "UActorComponent",
+            "TObjectPtr<>",
+            "UPROPERTY()",
+            "UFUNCTION()",
+            "AddDynamic",
+            "Enhanced Input",
+            "String Table",
+            "BindWidget",
+            "FInputModeGameAndUI",
+            "Color and Opacity",
+            "Content/Movies/",
+            "Intermediate/Build",
+            "register_slate_post_tick_callback()",
+            "finally",
+            "тексты веб-страниц",
+        ):
+            self.assertIn(token, code_sys)
+
+        # Verify MCP systemInstruction also receives shared workflow + UE 5.8 standards
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "Proj"
+            base = Path(tmp) / "Agent"
+            proj.mkdir()
+            base.mkdir()
+            (proj / "Proj.uproject").write_text('{"FileVersion": 3}', encoding="utf-8")
+            agent.write_json(base / "settings.json", {"mcp_channel_bridge": False, "epic_mcp_enabled": False})
+            gem_srv = _MockGeminiServer([[{"text": "Готово."}]])
+            gem_http, gem_url = gem_srv.start()
+            try:
+                res = agent.request_gemini_mcp_loop(
+                    "fake-key",
+                    "gemini-4-hydrogen",
+                    "Proj",
+                    proj,
+                    base,
+                    [],
+                    "Проверь правила",
+                    False,
+                    endpoint_base=gem_url,
+                )
+                self.assertEqual(res["reply"], "Готово.")
+                mcp_sys = gem_srv.captured_requests[0]["systemInstruction"]["parts"][0]["text"]
+                self.assertIn("Docs/Словарь_имен.md", mcp_sys)
+                self.assertIn("TObjectPtr<>", mcp_sys)
+                self.assertIn("register_slate_post_tick_callback()", mcp_sys)
+                self.assertIn("project_propose_patch", mcp_sys)
+            finally:
+                gem_http.shutdown()
+                gem_http.server_close()
+
+    def test_plan_mode_filter_summary_structure_and_memory_doc_symlink_guard(self):
+        from unittest import mock
+
+        # 1. Plan mode allows only Docs/*.md and blocks Source/, Config/, Scripts/, and non-.md docs
+        allowed_plan, blocked_plan = agent.filter_changes_for_mode(
+            "plan",
+            [
+                {"path": "Docs/Словарь_имен.md", "content": "# Names"},
+                {"path": "Docs/Выжимка_чата.md", "content": "# Summary"},
+                {"path": "Docs/Notes.txt", "content": "plain"},
+                {"path": "Source/MyActor.cpp", "content": "// cpp"},
+                {"path": "Config/DefaultEngine.ini", "content": "[Core]"},
+                {"path": "Scripts/helper.py", "content": "print(1)"},
+            ],
+        )
+        self.assertEqual([c["path"] for c in allowed_plan], ["Docs/Словарь_имен.md", "Docs/Выжимка_чата.md"])
+        self.assertEqual(blocked_plan, ["Docs/Notes.txt", "Source/MyActor.cpp", "Config/DefaultEngine.ini", "Scripts/helper.py"])
+
+        # Code mode allows all 4 folders while sandbox path validation still blocks root/escape paths
+        allowed_code, blocked_code = agent.filter_changes_for_mode(
+            "code",
+            [{"path": "Source/MyActor.cpp", "content": "// cpp"}],
+        )
+        self.assertEqual([c["path"] for c in allowed_code], ["Source/MyActor.cpp"])
+        self.assertEqual(blocked_code, [])
+        with self.assertRaises(ValueError):
+            agent.filter_changes_for_mode("code", [{"path": "AGENTS.md", "content": "x"}])
+        with self.assertRaises(ValueError):
+            agent.filter_changes_for_mode("code", [{"path": "../escape.cpp", "content": "x"}])
+
+        # 2. request_chat_summary sends updated section structure including Открытые вопросы и долги & Словарь_имен.md
+        captured_payloads: list[dict] = []
+
+        def fake_pool_request(_method, _url, body=None, **_kwargs):
+            captured_payloads.append(json.loads(body.decode("utf-8")))
+            resp = {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {"summaryMarkdown": "# Выжимка проекта Demo\n\n## 5. Открытые вопросы и долги\n- Нет"}
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+            return 200, {}, json.dumps(resp).encode("utf-8")
+
+        clean_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
+        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+            agent._HTTP_KEEPALIVE_POOL, "request", side_effect=fake_pool_request
+        ):
+            summary_md = agent.request_chat_summary(
+                "fake-key",
+                "gemini-4-hydrogen",
+                "Demo",
+                [{"role": "user", "mode": "plan", "text": "Обсудили этап 1"}],
+                "",
+            )
+        self.assertIn("Открытые вопросы и долги", summary_md)
+        sys_txt = captured_payloads[0]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("## 1. Кратко о проекте, жанре и этапе", sys_txt)
+        self.assertIn("## 5. Открытые вопросы и долги", sys_txt)
+        self.assertIn("## 6. Следующие шаги", sys_txt)
+        self.assertIn("Docs/Словарь_имен.md", sys_txt)
+
+        # 3. ensure_project_memory_docs rejects symlinked Docs directory
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside"
+            proj = Path(tmp) / "proj"
+            outside.mkdir()
+            proj.mkdir()
+            try:
+                os.symlink(outside, proj / "Docs", target_is_directory=True)
+            except OSError:
+                return
+            with self.assertRaises(ValueError):
+                agent.ensure_project_memory_docs(proj, "Proj")
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
