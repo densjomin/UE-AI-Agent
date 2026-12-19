@@ -103,9 +103,17 @@ export function buildAgentSettingsJson(config: Partial<DesktopAgentConfig> = {})
 export function buildStandaloneAgentPy(): string {
   const bridgeB64 = encodeUtf8Base64(buildUeEditorBridgePy());
   const initB64 = encodeUtf8Base64(buildInitUnrealPy());
+  let versionReplaced = false;
   const out = agentTemplate
+    .replace(/^APP_VERSION = "[^"]*"/m, () => {
+      versionReplaced = true;
+      return `APP_VERSION = "${APP_VERSION}"`;
+    })
     .replace(/^UE_BRIDGE_PY_B64 = "__UE_BRIDGE_PY_B64__"/m, `UE_BRIDGE_PY_B64 = "${bridgeB64}"`)
     .replace(/^INIT_UNREAL_PY_B64 = "__INIT_UNREAL_PY_B64__"/m, `INIT_UNREAL_PY_B64 = "${initB64}"`);
+  if (!versionReplaced) {
+    throw new Error('Failed to locate APP_VERSION constant in ai_agent.py.');
+  }
   if (/__[A-Z0-9_]+_B64__/.test(out)) {
     throw new Error('Failed to substitute embedded script placeholders in ai_agent.py.');
   }

@@ -239,11 +239,37 @@ test('Built archive substitutes placeholders cleanly, decodes to bridge/init scr
   assert.equal(Buffer.from(bridgeB64Match[1], 'base64').toString('utf8'), zipBridgePy);
   assert.equal(Buffer.from(initB64Match[1], 'base64').toString('utf8'), srcInitPy);
 
-  // 3. Archived ai_agent.py equals src/python/ai_agent.py with only the two placeholders substituted.
+  // 3. Archived ai_agent.py equals src/python/ai_agent.py with only the version and script placeholders substituted.
   const expectedFromTemplate = srcAgentPy
+    .replace(/^APP_VERSION = "[^"]*"/m, `APP_VERSION = "${APP_VERSION}"`)
     .replace('UE_BRIDGE_PY_B64 = "__UE_BRIDGE_PY_B64__"', `UE_BRIDGE_PY_B64 = "${bridgeB64Match[1]}"`)
     .replace('INIT_UNREAL_PY_B64 = "__INIT_UNREAL_PY_B64__"', `INIT_UNREAL_PY_B64 = "${initB64Match[1]}"`);
   assert.equal(zipAgentPy, expectedFromTemplate);
+});
+
+test('Archived settings.json, ai_agent.py, and ИНСТРУКЦИЯ.md versions match package.json', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
+    version: string;
+  };
+  assert.ok(pkg.version, 'package.json must define version');
+  assert.equal(APP_VERSION, pkg.version);
+
+  const bundle = await buildStandaloneDesktopAgentBundle();
+  const zip = await JSZip.loadAsync(bundle.bytes);
+
+  const settings = JSON.parse(await zip.file('settings.json')!.async('string')) as { version: string };
+  assert.equal(settings.version, pkg.version);
+
+  const agentPy = await zip.file('ai_agent.py')!.async('string');
+  const pyVersionMatch = agentPy.match(/^APP_VERSION = "([^"]+)"/m);
+  assert.ok(pyVersionMatch, 'APP_VERSION must be present in archived ai_agent.py');
+  assert.equal(pyVersionMatch[1], pkg.version);
+
+  const guideMd = await zip.file('ИНСТРУКЦИЯ.md')!.async('string');
+  assert.ok(
+    guideMd.startsWith(`# UE AI Agent v${pkg.version} `),
+    `Expected ИНСТРУКЦИЯ.md heading to contain v${pkg.version}`
+  );
 });
 
 
