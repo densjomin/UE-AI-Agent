@@ -48,6 +48,7 @@
 ### Исправлено
 - **Установка зависимостей через `npm`:** удалена устаревшая `devDependency` `esbuild ^0.25.0` (конфликтовавшая с Vite 8), добавлены `packageManager` и `engines` (`node >=22`), скрипт `clean` исправлен на `rm -rf dist`, `bun.lock` заменён на `package-lock.json`.
 - **Скрипты тестов и CI:** добавлены `npm test`, `npm run test:py` и `npm run check` в `package.json`, живой `tests/test_live_windows_ue58.py` исключён из обычного прогона в `desktopAgentBundle.test.ts`, настроен `.github/workflows/ci.yml` (Node 22 + Python 3.12 + `pyflakes`).
+- **Очистка репозитория и метаданных:** удалена неиспользуемая папка `public/assets/aistudio/` (~1.9 МБ) и лишний плагин `copy-unbundled-src-assets` из `vite.config.ts`, обновлены `name` и `description` в `metadata.json`.
 
 ---
 
