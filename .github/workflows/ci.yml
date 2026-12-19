@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Run TypeScript tests
+        run: npm test
+
+      - name: Run Python unit tests
+        run: npm run test:py
+
+      - name: Install pyflakes
+        run: python -m pip install --upgrade pip pyflakes
+
+      - name: Extract and check Python files
+        run: |
+          mkdir -p /tmp/ci-python
+          npx tsx -e "import fs from 'node:fs'; import { buildStandaloneAgentPy } from './src/utils/desktopAgentBundle.ts'; import { buildInitUnrealPy, buildUeEditorBridgePy } from './src/utils/ueBridgeBundle.ts'; fs.writeFileSync('/tmp/ci-python/ai_agent.py', buildStandaloneAgentPy(), 'utf8'); fs.writeFileSync('/tmp/ci-python/ue_editor_bridge.py', buildUeEditorBridgePy(), 'utf8'); fs.writeFileSync('/tmp/ci-python/init_unreal.py', buildInitUnrealPy(), 'utf8');"
+          python -m py_compile /tmp/ci-python/ai_agent.py /tmp/ci-python/ue_editor_bridge.py /tmp/ci-python/init_unreal.py
+          python -m pyflakes /tmp/ci-python/ai_agent.py /tmp/ci-python/ue_editor_bridge.py /tmp/ci-python/init_unreal.py

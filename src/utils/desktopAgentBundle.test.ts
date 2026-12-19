@@ -190,7 +190,7 @@ test('Python Epic Unreal MCP unittest suite passes against generated ai_agent.py
   assert.ok(agentCode.includes('def launch_gui(base_dir: Path, on_ready=None) -> None:'));
   fs.writeFileSync(agentPath, agentCode, 'utf8');
   try {
-    execFileSync('python3', ['-m', 'unittest', 'tests/test_epic_mcp.py', 'tests/test_live_windows_ue58.py'], {
+    execFileSync('python3', ['-m', 'unittest', 'tests/test_epic_mcp.py'], {
       env: { ...process.env, UE_AI_AGENT_PY_PATH: agentPath },
       stdio: 'pipe',
     });

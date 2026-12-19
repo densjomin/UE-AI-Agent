@@ -13,7 +13,10 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test src/utils/*.test.ts",
+    "test:py": "python tests/test_epic_mcp.py",
+    "check": "npm run lint && npm run build && npm test"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
