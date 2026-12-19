@@ -56,6 +56,10 @@ SNAPSHOT_MAX_EXPANDED = 32 * 1024 * 1024
 SNAPSHOT_MAX_FILES = 1000
 MAX_ZIP_EXPANDED = 8 * 1024 * 1024
 MAX_ZIP_ENTRIES = 120
+MAX_OFFICE_XML_BYTES = 20 * 1024 * 1024
+MAX_OFFICE_TOTAL_BYTES = 50 * 1024 * 1024
+UNSAFE_OFFICE_XML_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+UNSAFE_OFFICE_XML_TEXT_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 URL_READ_MAX_COUNT = 3
 URL_READ_TIMEOUT = 12
 URL_READ_MAX_BYTES = 1_500_000
@@ -522,6 +526,52 @@ def _xml_local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
+def read_zip_member_limited(
+    zf: zipfile.ZipFile,
+    name: str | zipfile.ZipInfo,
+    max_bytes: int = MAX_OFFICE_XML_BYTES,
+) -> bytes:
+    info = name if isinstance(name, zipfile.ZipInfo) else zf.getinfo(name)
+    member_label = info.filename
+    if max_bytes < 0 or info.file_size < 0 or info.file_size > max_bytes:
+        raise ValueError(
+            f"Файл {member_label} внутри документа превышает допустимый размер ({format_file_size(max(0, max_bytes))})."
+        )
+    chunks: list[bytes] = []
+    total = 0
+    limit = max_bytes + 1
+    with zf.open(info, "r") as member:
+        while total < limit:
+            chunk = member.read(min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"Файл {member_label} внутри документа превышает допустимый размер ({format_file_size(max_bytes)})."
+                )
+    return b"".join(chunks)
+
+
+def _parse_safe_office_xml(raw_xml: bytes) -> ET.Element:
+    if UNSAFE_OFFICE_XML_RE.search(raw_xml):
+        raise ValueError("Небезопасный XML в документе.")
+    if raw_xml.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw_xml[:256]:
+        for enc in ("utf-16", "utf-16-le", "utf-16-be"):
+            try:
+                decoded = raw_xml.decode(enc)
+                if UNSAFE_OFFICE_XML_TEXT_RE.search(decoded):
+                    raise ValueError("Небезопасный XML в документе.")
+                break
+            except UnicodeDecodeError:
+                continue
+    try:
+        return ET.fromstring(raw_xml)
+    except ET.ParseError as exc:
+        raise ValueError("Повреждённый XML внутри документа.") from exc
+
+
 def extract_docx_text(raw: bytes) -> str:
     try:
         zf = zipfile.ZipFile(io.BytesIO(raw))
@@ -530,7 +580,12 @@ def extract_docx_text(raw: bytes) -> str:
     with zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("В файле .docx не найдено содержимое word/document.xml.")
-        root = ET.fromstring(zf.read("word/document.xml"))
+        raw_doc = read_zip_member_limited(
+            zf,
+            "word/document.xml",
+            max_bytes=min(MAX_OFFICE_XML_BYTES, MAX_OFFICE_TOTAL_BYTES),
+        )
+        root = _parse_safe_office_xml(raw_doc)
 
     def para_text(p_elem) -> str:
         buf: list[str] = []
@@ -581,9 +636,25 @@ def extract_xlsx_text(raw: bytes) -> str:
 
     with zf:
         names = set(zf.namelist())
+        remaining_budget = MAX_OFFICE_TOTAL_BYTES
+
+        def read_office_xml(member_name: str) -> ET.Element:
+            nonlocal remaining_budget
+            if remaining_budget <= 0:
+                raise ValueError(
+                    f"Распакованный XML документа превышает общий лимит ({format_file_size(MAX_OFFICE_TOTAL_BYTES)})."
+                )
+            raw_xml = read_zip_member_limited(
+                zf,
+                member_name,
+                max_bytes=min(MAX_OFFICE_XML_BYTES, remaining_budget),
+            )
+            remaining_budget -= len(raw_xml)
+            return _parse_safe_office_xml(raw_xml)
+
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            ss_root = read_office_xml("xl/sharedStrings.xml")
             for si in ss_root:
                 if _xml_local_name(si.tag) == "si":
                     parts = [n.text or "" for n in si.iter() if _xml_local_name(n.tag) == "t"]
@@ -592,7 +663,7 @@ def extract_xlsx_text(raw: bytes) -> str:
         sheet_targets: list[tuple[str, str]] = []
         rels_map: dict[str, str] = {}
         if "xl/_rels/workbook.xml.rels" in names:
-            rel_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            rel_root = read_office_xml("xl/_rels/workbook.xml.rels")
             for rel in rel_root:
                 rid = rel.attrib.get("Id")
                 target = rel.attrib.get("Target", "")
@@ -603,7 +674,7 @@ def extract_xlsx_text(raw: bytes) -> str:
                     rels_map[rid] = clean_target
 
         if "xl/workbook.xml" in names:
-            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            wb_root = read_office_xml("xl/workbook.xml")
             for elem in wb_root.iter():
                 if _xml_local_name(elem.tag) == "sheet":
                     sname = elem.attrib.get("name", "Лист")
@@ -626,7 +697,7 @@ def extract_xlsx_text(raw: bytes) -> str:
 
         output_sections: list[str] = []
         for sheet_name, target_path in sheet_targets:
-            ws_root = ET.fromstring(zf.read(target_path))
+            ws_root = read_office_xml(target_path)
             rows_out: list[str] = []
             for row_el in ws_root.iter():
                 if _xml_local_name(row_el.tag) != "row":
@@ -712,7 +783,15 @@ def extract_zip_text(raw: bytes, archive_name: str) -> str:
             if total_expanded + info.file_size > MAX_ZIP_EXPANDED:
                 skipped += 1
                 continue
-            data = zf.read(info)
+            try:
+                data = read_zip_member_limited(
+                    zf,
+                    info,
+                    max_bytes=min(SNAPSHOT_FILE_LIMIT, MAX_ZIP_EXPANDED - total_expanded),
+                )
+            except ValueError:
+                skipped += 1
+                continue
             total_expanded += len(data)
             processed += 1
             if ext == ".docx":

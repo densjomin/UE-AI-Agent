@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.server
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,9 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
+import zipfile
 
 
 def _load_agent_module():
@@ -2054,6 +2057,151 @@ class OptimizationAndSecurityTests(unittest.TestCase):
         self.assertEqual(agent._resolve_app_version("1.3.1"), "1.3.1")
         if not os.environ.get("UE_AI_AGENT_PY_PATH", "").strip():
             self.assertEqual(agent.APP_VERSION, "dev")
+
+
+class OfficeDocumentSecurityTests(unittest.TestCase):
+    @staticmethod
+    def _build_zip_bytes(entries: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, data in entries.items():
+                zf.writestr(name, data)
+        return buf.getvalue()
+
+    def test_docx_zip_bomb_rejected_fast_without_memory_growth(self):
+        # 250 MiB repetitive payload compresses to < 300 KiB without holding 250 MiB in RAM.
+        buf = io.BytesIO()
+        chunk = b"A" * (1024 * 1024)
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            with zf.open("word/document.xml", "w") as member:
+                for _ in range(250):
+                    member.write(chunk)
+        bomb_bytes = buf.getvalue()
+        self.assertLess(len(bomb_bytes), 2 * 1024 * 1024)
+
+        tracemalloc.start()
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                agent.extract_docx_text(bomb_bytes)
+            elapsed = time.monotonic() - t0
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertIn("превышает допустимый размер", str(ctx.exception))
+        self.assertLess(elapsed, 1.0)
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    def test_read_zip_member_limited_blocks_spoofed_file_size(self):
+        # Simulate a ZIP whose header lies (file_size=100), while the stream yields > MAX_OFFICE_XML_BYTES.
+        class _FakeMember(io.RawIOBase):
+            def __init__(self, total_bytes: int):
+                self._remaining = total_bytes
+                self.bytes_read = 0
+
+            def readable(self):
+                return True
+
+            def read(self, size: int = -1) -> bytes:
+                if self._remaining <= 0 or size == 0:
+                    return b""
+                n = self._remaining if size < 0 else min(size, self._remaining)
+                self._remaining -= n
+                self.bytes_read += n
+                return b"B" * n
+
+        member_stream = _FakeMember(250 * 1024 * 1024)
+
+        class _FakeZip:
+            def getinfo(self, name: str):
+                return type("Info", (), {"filename": name, "file_size": 100})()
+
+            def open(self, _info, _mode="r"):
+                return member_stream
+
+        with self.assertRaises(ValueError) as ctx:
+            agent.read_zip_member_limited(
+                _FakeZip(),  # type: ignore[arg-type]
+                "word/document.xml",
+                max_bytes=agent.MAX_OFFICE_XML_BYTES,
+            )
+        self.assertIn("превышает допустимый размер", str(ctx.exception))
+        # Stopped reading immediately once max_bytes + 1 was reached (not 250 MiB).
+        self.assertLessEqual(member_stream.bytes_read, agent.MAX_OFFICE_XML_BYTES + 65536)
+
+    def test_xlsx_total_unpacked_xml_limit_enforced_across_sheets(self):
+        # 3 sheets * ~18 MiB each: individually < 20 MiB, total ~54 MiB > 50 MiB total limit.
+        buf = io.BytesIO()
+        row_chunk = (b'<row r="1"><c r="A1" t="inlineStr"><is><t>' + b"X" * 1000 + b"</t></is></c></row>") * 1000
+        # len(row_chunk) ~ 1.05 MB; 17 repeats ~ 17.85 MB (< 20 MiB per sheet, ~53.5 MiB total > 50 MiB).
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "xl/workbook.xml",
+                b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+            )
+            for idx in range(1, 4):
+                with zf.open(f"xl/worksheets/sheet{idx}.xml", "w") as member:
+                    member.write(b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>')
+                    for _ in range(17):
+                        member.write(row_chunk)
+                    member.write(b"</sheetData></worksheet>")
+        with self.assertRaises(ValueError) as ctx:
+            agent.extract_xlsx_text(buf.getvalue())
+        self.assertIn("превышает", str(ctx.exception))
+
+    def test_docx_and_xlsx_reject_doctype_and_entity(self):
+        doctype_doc = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<!DOCTYPE root [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+            b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            b"<w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>"
+        )
+        docx_bytes = self._build_zip_bytes({"word/document.xml": doctype_doc})
+        with self.assertRaises(ValueError) as ctx_docx:
+            agent.extract_docx_text(docx_bytes)
+        self.assertIn("Небезопасный XML в документе", str(ctx_docx.exception))
+
+        entity_only_doc = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b"<!entity secret 'value'>"
+            b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            b"<w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"
+        )
+        with self.assertRaises(ValueError) as ctx_ent:
+            agent.extract_docx_text(self._build_zip_bytes({"word/document.xml": entity_only_doc}))
+        self.assertIn("Небезопасный XML в документе", str(ctx_ent.exception))
+
+        xlsx_doctype_bytes = self._build_zip_bytes(
+            {
+                "xl/workbook.xml": b'<!DOCTYPE workbook><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+                "xl/worksheets/sheet1.xml": b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>',
+            }
+        )
+        with self.assertRaises(ValueError) as ctx_xlsx:
+            agent.extract_xlsx_text(xlsx_doctype_bytes)
+        self.assertIn("Небезопасный XML в документе", str(ctx_xlsx.exception))
+
+    def test_valid_docx_and_xlsx_extract_normally(self):
+        docx_bytes = self._build_zip_bytes(
+            {
+                "word/document.xml": (
+                    b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    b"<w:body><w:p><w:r><w:t>UE 5.8 Check</w:t></w:r></w:p></w:body></w:document>"
+                )
+            }
+        )
+        self.assertEqual(agent.extract_docx_text(docx_bytes), "UE 5.8 Check")
+
+        xlsx_bytes = self._build_zip_bytes(
+            {
+                "xl/sharedStrings.xml": b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Actor</t></si></sst>',
+                "xl/_rels/workbook.xml.rels": b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+                "xl/workbook.xml": b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Main" r:id="rId1"/></sheets></workbook>',
+                "xl/worksheets/sheet1.xml": b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>',
+            }
+        )
+        self.assertEqual(agent.extract_xlsx_text(xlsx_bytes), "### Лист: Main\nActor | 42")
 
 
 if __name__ == "__main__":
