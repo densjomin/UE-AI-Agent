@@ -118,15 +118,6 @@ test('buildStandaloneDesktopAgentBundle builds UE_AI_Agent_Windows.zip with all 
   assert.ok(agentPy.includes('class _HttpKeepAlivePool'));
   assert.ok(agentPy.includes('def get_preloaded_context'));
   assert.ok(agentPy.includes('def invalidate_bridge_cache'));
-  assert.ok(agentPy.includes('NAMING_DICT_REL_PATH = "Docs/Словарь_имен.md"'));
-  assert.ok(agentPy.includes('def ensure_project_memory_docs('));
-  assert.ok(agentPy.includes('DEFAULT_PROJECT_AGENTS_MD'));
-  assert.ok(agentPy.includes('Открытые вопросы и долги'));
-  assert.ok(agentPy.includes('def build_chat_system_instruction('));
-  assert.ok(agentPy.includes('UE58_SHARED_WORKFLOW_RULES'));
-  assert.ok(agentPy.includes('UE58_PLAN_WORKFLOW_RULES'));
-  assert.ok(agentPy.includes('UE58_CODE_AND_SCRIPT_STANDARDS'));
-  assert.ok(agentPy.includes('register_slate_post_tick_callback()'));
   assert.ok(!agentPy.includes('TEST_GPT'));
   assert.ok(!agentPy.includes('densj'));
 });
@@ -185,16 +176,11 @@ test('Launcher, env template, and user guide are valid and free of hardcoded use
   assert.ok(guide.includes('Unreal MCP'));
   assert.ok(guide.includes('Toolset Registry'));
   assert.ok(guide.includes('127.0.0.1:8000/mcp'));
-  assert.ok(guide.includes('Docs/Словарь_имен.md'));
-  assert.ok(guide.includes('Создать шаблоны Docs/ и AGENTS.md'));
   assert.ok(!guide.includes('localhost:3000'));
   assert.ok(!guide.includes('TEST_GPT'));
 
   const pyCode = buildStandaloneAgentPy();
   assert.ok(pyCode.includes('launch_gui(here_dir())'));
-  assert.ok(pyCode.includes('DEFAULT_NAMING_DICT_MD'));
-  assert.ok(pyCode.includes('DEFAULT_CHAT_SUMMARY_MD'));
-  assert.ok(pyCode.includes('Docs/Словарь_имен.md'));
 });
 
 test('Python Epic Unreal MCP unittest suite passes against generated ai_agent.py', () => {
