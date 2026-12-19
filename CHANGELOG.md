@@ -10,6 +10,131 @@
 
 - *(Сюда записывайте запланированные доработки и идеи для следующих версий, прежде чем выпустить новый релиз.)*
 - [ ] Шаблоны пользовательских документов и правил проекта (`templates/`).
+- [ ] **Гибридный веб-поиск в чате (`ai_agent.py`):**
+  - Сохранить текущее бесплатное локальное чтение ссылок из сообщения (URL) силами Python.
+  - Добавить поддержку бесплатного ежемесячного Search API **Tavily** (ключ `TAVILY_API_KEY` в `.env`, через стандартный `urllib`) и опциональный `google_search` grounding для Paid Tier.
+- [ ] **Встроенная база знаний разработчика UE 5.8 (Вариант 1 — компиляция в код `ai_agent.py`, Read-Only + SQLite FTS5 в RAM):**
+  - **Исходники для разработчика (`knowledge/`):** хранение выверенных технических карточек в Markdown (структура с метаданными: тема, теги RU/EN, версия UE 5.8, источник; разбиение по заголовкам без разрыва блоков кода).
+  - **Компиляция при сборке (`scripts/build_kb` → `src/utils/embeddedKnowledgeBase.ts` → `desktopAgentBundle.ts`):** валидация лимитов/дубликатов/секретов (`SENSITIVE_RE`), генерация токенов для `CamelCase` и `snake_case`, сжатие (`zlib` + Base64) и вшитие констант `BUILTIN_UE58_CORE` и `EMBEDDED_KB_B64` прямо в `ai_agent.py` (по аналогии с `UE_BRIDGE_PY_B64`).
+  - **Поиск и подача в рантайме (`ai_agent.py`, без `pip install`, Python 3.10+):** распаковка индекса в SQLite `:memory:` с таблицей `kb_fts` (`FTS5` / BM25) при запуске, галочка «Справочник UE 5.8 (встроенный)» (вкл. по умолчанию, сохранение в `settings.json`), автоматическая выборка топ-3–5 карточек в `Plan`/`Code` (в рамках бюджета токенов) и read-only инструмент `kb_search` / `kb_read` в режиме `MCP`.
+  - **Приоритет без блокировки знаний модели:** в системном промпте карточки задаются как уточняющий эталон для UE 5.8 (защита от устаревших API) в дополнение к файлам проекта и общим знаниям Gemini.
+
+### План развития гибридного режима MCP (из технического разбора `v1.2.2`–`v1.2.3`)
+
+**База, уже реализованная в `v1.2.0`–`v1.2.3` (первый контур MCP):**
+- [x] Трёхрежимный переключатель `Plan (без кода)` | `Code (diff)` | `MCP (редактор)`, политики `confirm_writes` / `auto_scene` (`mcp_max_steps = 15`, до `30`), кнопка **«Стоп»**, индикатор `bridge_status_var` (`мост v2.4 :порт`) и авто-обновление ревизии моста.
+- [x] Цикл Gemini Function Calling (`request_gemini_mcp_loop` поверх `v1beta`) с сохранением `thoughtSignature`/`thought`, передачей скриншотов как `inlineData`, паузой при `429` (`Retry-After`) и 4 песочными инструментами (`project_list_files`, `project_read_file`, `project_propose_patch`, `project_enable_geometry_plugin`).
+- [x] Живой мост `ue_editor_bridge.py` (`v2.4`, `127.0.0.1`, `Bearer UE_BRIDGE_TOKEN`, очередь главного потока `register_slate_post_tick_callback`, транзакции `ScopedEditorTransaction`, выключенный по умолчанию `ue_execute_python`), маршруты `GET /tools` / `POST /call-tool` и 14 инструментов `ue_*`.
+- [x] *Проверка и доработка текущего контура (`v1.2.3`, `BRIDGE_REVISION = 4`):* на живом UE 5.8 проверены `ue_capture_viewport`, `ue_pcg_run`, `ue_anim_inspect_sequence` и `ue_sequencer_manage`; исправлены чтение `AnimSequence` через `unreal.AnimationLibrary`, обязательный аргумент `pcg_comp.cleanup(remove_components)` и строковый `Guid` биндингов Sequencer. *(На будущее: удержание компактного контекста в длинных цепочках `turn_contents`.)*
+
+#### Логический этап 5. На будущее — опциональный C++ Editor Plugin (`UEAIAgentGraphTools`)
+- [ ] После живой проверки в UE 5.8 оценить реальные возможности `editor_toolset.toolsets.blueprint.BlueprintTools` и `ObjectTools`; если их не хватит для создания `K2Node_CallFunction` / `K2Node_Event` и соединения пинов `UEdGraphPin::MakeLinkTo`, добавить отдельный опциональный C++-плагин (`UnrealEd`, `BlueprintGraph`, `GraphEditor`).
+
+---
+
+## [Готово после 1.3.1 — к следующему релизу]
+
+### Добавлено и улучшено
+- **Переключатель каналов MCP в UI (две галочки: `[✓] Канал 1: Мост UE` и `[✓] Канал 2: Epic MCP`):**
+  - Включена и выключается прямо из окна `ai_agent.py` любая из 4 комбинаций каналов (оба, только Канал 1, только Канал 2 или оба выключены — с локальными `project_*` и `ue_get_output_log`) с сохранением в `settings.json` (`mcp_channel_bridge` и `epic_mcp_enabled`).
+  - Объявления (`functionDeclarations`) отключённого канала не отправляются в Gemini API (экономия входных токенов на каждом шаге и меньше путаницы инструментов), отключение честно отражается в системном промпте и индикаторе статуса, а при снятой галочке Канала 2 порт `:8000` не опрашивается.
+- **Живой мост UE 5.8 `v2.5` (`ue_editor_bridge.py`, `BRIDGE_REVISION = 5`):**
+  - Ожидание записи скриншота вьюпорта на диск в `ue_capture_viewport` (`_wait_and_collect_screenshot`) увеличено с `8` до **`30` секунд** по умолчанию, добавлен опциональный параметр `timeout_sec` (`5..120` сек) и автоматическая очистка временных снимков `vp_*.png` старше 5 минут в `_AIAgent/screenshots/`.
+- **Тесты и живая проверка на Windows + UE 5.8:**
+  - Добавлен файл `tests/test_live_windows_ue58.py` для проверки реального графического окна Tkinter (`820×620`, без обрезания и наложений, 4 комбинации галочек, сохранение в `settings.json`, отсутствие опроса `:8000`) и реального открытого редактора UE 5.8 (`--live-ue`, опционально `--with-gemini`), а также расширен `tests/test_epic_mcp.py` (10 тестов).
+  - Пройдена полная серия из 5 живых проверок на Windows 10/11 + UE 5.8 (UI без наложений при `820×620`, работа только Канала 1, только Канала 2, обоих выключенных с локальным `ue_get_output_log` + `project_list_files` после перезапуска и одновременный вызов `ue_capture_viewport` 1024×576 + `epic_mcp_read_skill` 15 навыков при обоих включённых каналах).
+  - Актуализированы `README.md`, встроенная `ИНСТРУКЦИЯ.md` (`Мост v2.5`, 30 сек для скриншота, Тест 11) и `CHANGELOG.md`.
+
+---
+
+## [1.3.1] — 2026-12-17
+
+### Улучшено
+- **Авто-фолбэк в `epic_mcp_describe_toolset` (`EpicMcpClient.describe_toolset`):**
+  - При случайной передаче имени конкретного метода вида `A.B.Method` (например, `PCGToolset.PCGToolset.CreateGraph` или `ToolsetRegistry.AgentSkillToolset.GetSkills`) вместо имени toolset'а `A.B` (а также `A.Method` вместо `A`), клиент автоматически пробует описать родительский toolset (`rsplit(".", 1)[0]`) в рамках того же вызова без лишнего шага ошибки в цикле агента.
+  - Валидные имена toolset'ов (`A.B`) по-прежнему описываются с первой попытки без лишних запросов; при провале обоих вариантов возвращается объединённое сообщение об ошибке с пометкой `fallback_tried`.
+  - При успешном авто-фолбэке все инструменты родительского toolset'а кэшируются (`_described_tools`, `_toolset_of_tool`, `_known_toolsets`) для последующих вызовов `epic_mcp_call_tool` и проверки безопасности `classify_epic_mcp_tool_safety`, а в ответ добавляются поля `fallback_from`, `resolved_toolset` и `note`.
+  - Поддержаны одиночные и списочные запросы через запятую (включая массивную схему `toolsets`/`tools`/`names`), JSON-RPC ошибки параметров и резервный режим `direct_tools`.
+- **Тесты и документация:**
+  - В `tests/test_epic_mcp.py` добавлен тест `test_describe_toolset_auto_fallback_to_parent` (проверка `A.B.Method → A.B`, прямого `A.B`, списка через запятую, несуществующего `Unknown.Group.Method`, режима `direct_tools` и сквозного цикла `request_gemini_mcp_loop`).
+  - Проведена живая проверка из 4 шагов на реальном UE 5.8 (`127.0.0.1:8000/mcp`): фолбэк `ToolsetRegistry.AgentSkillToolset.GetSkills → ToolsetRegistry.AgentSkillToolset`, пакетный запрос с `PCGToolset.PCGToolset.DummyMethod`, проверка кэша безопасности и вызов `ListSkills`, а также сквозной прогон в окне `ai_agent.py` с Gemini (`[1/15] epic_mcp_describe_toolset → OK` за один шаг).
+  - Обновлены `README.md`, встроенная `ИНСТРУКЦИЯ.md` и версия `1.3.1` в `package.json` и `desktopAgentBundle.ts`.
+
+---
+
+## [1.3.0] — 2026-12-16
+
+Реализован второй канал MCP — интеграция с официальным встроенным **Epic Unreal MCP** (`http://127.0.0.1:8000/mcp`) по Логическим этапам 1–4.
+
+### Добавлено
+- **Настройки и двухканальный индикатор (`ai_agent.py`, `settings.json`):**
+  - Через `.setdefault` добавлены поля `"epic_mcp_enabled": true` и `"epic_mcp_url": "http://127.0.0.1:8000/mcp"` с проверкой строго локального адреса (`127.0.0.1` / `localhost` / `::1`).
+  - Индикатор `bridge_status_var` (`format_dual_channel_status`) отображает оба канала одновременно: `UE 5.8: открыт (Мост v2.4 :порт | Epic MCP :8000)` / `Epic MCP выкл` / `Epic MCP нет :8000`, используя лёгкий `probe_epic_mcp_status()` (таймаут `0.7` сек раз в `4.5` сек без тяжёлого `initialize` на каждом опросе).
+  - При первом обнаружении активного `:8000` в чат записывается однократная системная памятка о том, что встроенный `Unreal MCP` в UE 5.8 не защищён токеном и должен использоваться строго локально на `127.0.0.1`.
+- **Транспортный клиент `EpicMcpClient` (Streamable HTTP поверх `urllib.request`):**
+  - Полный жизненный цикл сессии MCP (`protocolVersion: "2025-11-25"`): `initialize` → сохранение `Mcp-Session-Id` → `notifications/initialized` (`202`) → `tools/list` (пагинация `nextCursor` и кэширование) → `tools/call`.
+  - Поддержка ответов `application/json` и `text/event-stream` (многострочные SSE-чанки `data: ...`) и автоматическое пересоздание сессии при перезапуске UE (`HTTP 400/404/410` или ошибка устаревшей сессии).
+- **4 мета-инструмента, безопасность и маршрутизация (`request_gemini_mcp_loop`):**
+  - Компактные обёртки `epic_mcp_list_toolsets`, `epic_mcp_describe_toolset`, `epic_mcp_call_tool` (с поддержкой `ProgrammaticToolset` и пробросом `type: "image"` как `inlineData`) и `epic_mcp_read_skill` (`ToolsetRegistry.AgentSkillToolset`), работающие как с режимом мета-инструментов UE 5.8 (`list_toolsets`/`describe_toolset`/`call_tool` со схемой `toolset_name` + `tool_name` + `arguments` и массивом `skillPaths` в `GetSkills`), так и с прямым `tools/list`.
+  - Классификация безопасности `classify_epic_mcp_tool_safety` для `confirm_writes` / `auto_scene`: мета-инструменты чтения разрешены без запроса, в `epic_mcp_call_tool` автоматически пропускаются инструменты с `annotations.readOnlyHint == True` и безопасными глаголами чтения как в `snake_case` (`get_`, `list_`, `find_`, `search_`, `inspect_`, `read_`, `describe_`, `query_`, `check_`, `snapshot`), так и в `PascalCase` UE 5.8 (`ListSkills`, `GetSkills`, `GetAssetDiscoveryInfo`, `FindNiagaraScripts` и др.), а также `SemanticSearchToolset` и `LogsToolset.get_*`; все остальные вызовы (включая `ProgrammaticToolset`) при `confirm_writes` запрашивают подтверждение пользователя.
+  - Зафиксирована маршрутизация в системном промпте (геометрия/сплайны/скриншоты/кастомный Python → `ue_*`, без кликов UI через `SlateInspectorToolset`; графы `PCG`/`Niagara`/`Material`/`UMG`/`ControlRig`/`Blueprint`, `Sequencer` и `SemanticSearch` → `epic_mcp_*`; код/конфиги/доки → `project_propose_patch`) и грациозная деградация при отключённом `:8000` или закрытом UE.
+- **Тесты и документация:**
+  - Добавлен набор Python unit-тестов (`tests/test_epic_mcp.py`, `unittest`, 8 тестов) с мок-серверами Epic MCP (включая точную схему UE 5.8 `toolset_name`/`tool_name`/`skillPaths`, JSON + SSE + `nextCursor` + сброс сессии) и Gemini `v1beta` (`confirm_writes` / `auto_scene`), интегрированный в прогон `src/utils/desktopAgentBundle.test.ts`.
+  - Обновлены `README.md`, `ИНСТРУКЦИЯ.md` и `CHANGELOG.md` разделом о включении плагинов UE 5.8 (`Unreal MCP`, `Toolset Registry`, `All Toolsets`) и Тестом 10 проверки обоих каналов. Проведена живая проверка всех этапов на реальном UE 5.8 (9 toolset'ов, 15 навыков `AgentSkillToolset`, чтение `Skill_PCGGraphGeneration`, отмена/подтверждение `PCGToolset.PCGToolset.CreateGraph`, совместный запуск с `ue_get_level_actors`/`ue_capture_viewport`, работа при закрытом UE и авто-восстановление `Mcp-Session-Id` после перезапуска редактора).
+
+---
+
+## [1.2.3] — 2026-12-16
+
+### Исправлено (по итогам живой проверки моста в UE 5.8, `BRIDGE_REVISION = 4`)
+- **Анимации UE 5.8 (`ue_anim_inspect_sequence` и `ue_get_asset_details`):**
+  - В UE 5.8 свойство `data_model` у `AnimSequence` возвращает `None`, а `notifies` закрыто для `get_editor_property` (`is protected`).
+  - Извлечение `num_frames`, `num_keys`, `fps`, `bone_tracks` и `notifies` переведено на штатный `unreal.AnimationLibrary` (`get_num_frames`, `get_num_keys`, `get_animation_track_names`, `get_animation_notify_events`, `get_animation_notify_event_names`, `get_anim_notify_event_trigger_time`, `get_anim_notify_event_duration`) с резервным чтением `data_model_interface` / расчётом `fps` и независимыми блоками, чтобы сбой одного поля не скрывал остальные.
+- **PCG в UE 5.8 (`ue_pcg_run`):**
+  - В UE 5.8 вызов `pcg_comp.cleanup()` без параметров падает с `TypeError: cleanup() required argument 'remove_components' (pos 1) not found`.
+  - В `action="cleanup"` и в `action="generate"` при `cleanup_first=true` теперь передаётся `bool(args.get("remove_components", False))` (добавлено и в схему `ue_pcg_run`).
+- **Sequencer (`ue_sequencer_manage`):**
+  - Добавлен хелпер `_guid_to_str`: идентификаторы `bindings` теперь выводятся читаемой строкой (`to_string()` / `SystemLibrary.conv_guid_to_string()` / hex `a,b,c,d`) вместо `<Struct 'Guid' ...>`.
+
+---
+
+## [1.2.2] — 2026-12-15
+
+### Исправлено
+- **GeometryScript в UE 5.8 (`ue_geometry_create_mesh` / `BRIDGE_REVISION = 3`):**
+  - В Python API Unreal Engine 5.8 отсутствует `unreal.StaticMeshFactory`. Создание нового `StaticMesh` из `DynamicMesh` переведено на штатный `unreal.GeometryScript_NewAssetUtils.create_new_static_mesh_asset_from_mesh` (с `GeometryScriptCreateNewStaticMeshAssetOptions`, нормалями, тангентами и коллизией), а перезапись существующего `StaticMesh` по-прежнему использует `copy_mesh_to_static_mesh`.
+
+---
+
+## [1.2.1] — 2026-12-15
+
+### Исправлено
+- **Работа со сплайнами в UE 5.8 (`ue_spline_create_or_update`):**
+  - В Python API Unreal Engine 5.8 у `unreal.Actor` отсутствует метод `add_component_by_class`. Создание `SplineComponent`, `SplineMeshComponent` и очистка старых сегментов переведены на штатный `unreal.SubobjectDataSubsystem` (`k2_gather_subobject_data_for_instance`, `add_new_subobject`, `k2_delete_subobject_from_instance`) и `SubobjectDataBlueprintFunctionLibrary`.
+- **Авто-проверка ревизии моста при установке (`install_ue_bridge` / `BRIDGE_REVISION = 2`):**
+  - Кнопка **«Установить мост UE»** теперь сравнивает `(BRIDGE_PROTOCOL_VERSION, BRIDGE_REVISION)` между файлом `ue_editor_bridge.py` на диске и встроенным в `ai_agent.py`, всегда выбирая более новую версию и обновляя устаревшую копию рядом с `ai_agent.py`.
+  - В `/health` и `bridge_state.json` добавлено поле `revision`, чтобы статус окна явно подсказывал о необходимости перезапуска UE при наличии обновления моста.
+
+---
+
+## [1.2.0] — 2026-12-15
+
+Добавлен агентный режим **`MCP (редактор)`** с поддержкой Gemini Function Calling (`v1beta`) и расширенным мостом UE 5.8 v2.
+
+### Добавлено
+- **Трёхрежимный переключатель и панель управления MCP (`ai_agent.py`):**
+  - Переключатель режимов **`Plan (без кода)`**, **`Code (diff)`** и **`MCP (редактор)`**.
+  - Селектор политики безопасности MCP: **`Подтверждать правки`** (чтение без запроса, запись с подтверждением) и **`Авто в сцене (Ctrl+Z)`** (до `15` шагов с undo-транзакциями, при этом C++-правки всё равно проходят через diff и **«Применить»**).
+  - Кнопка **«Стоп»** для отмены цикла агента и отображение текущих шагов в статусе и блоке *«Шаги MCP-агента»*.
+  - Новые поля настроек `mcp_policy` и `mcp_max_steps` в `settings.json`.
+- **Агентный цикл Gemini Function Calling (`request_gemini_mcp_loop`):**
+  - Корректное сохранение сырых `parts` ответа модели (включая `thoughtSignature`) между ходами `v1beta`.
+  - Поддержка параллельных `functionCall`, передачи скриншотов вьюпорта как `inlineData` и отмены/паузы при `429 RESOURCE_EXHAUSTED`.
+  - Локальные песочные инструменты проекта: `project_list_files`, `project_read_file`, `project_propose_patch` (подготовка diff с резервным копированием) и `project_enable_geometry_plugin` (включение `GeometryScripting` в `*.uproject` с подтверждением).
+- **Живой мост редактора UE 5.8 v2 (`ue_editor_bridge.py`, `BRIDGE_PROTOCOL_VERSION = 2`):**
+  - Маршруты `GET /tools` и `POST /call-tool` (по `127.0.0.1` + `Bearer UE_BRIDGE_TOKEN`).
+  - 14 инструментов редактора: инспекция и зрение (`ue_get_level_actors`, `ue_get_selected_actors`, `ue_find_assets`, `ue_get_asset_details`, `ue_capture_viewport`, `ue_get_output_log`), сцена (`ue_spawn_actor`, `ue_modify_actors`, `ue_delete_actors`), сплайны (`ue_spline_create_or_update`), процедурная геометрия `GeometryScript` с запеканием в `StaticMesh` (`ue_geometry_create_mesh`), `PCG` (`ue_pcg_run`), анимация и `Sequencer` (`ue_anim_inspect_sequence`, `ue_sequencer_manage`).
+  - Все операции выполняются строго в главном потоке редактора через `_TASK_QUEUE` + `register_slate_post_tick_callback()`, а изменяющие инструменты оборачиваются в `unreal.ScopedEditorTransaction` (`Ctrl + Z`).
 
 ---
 
@@ -18,6 +143,9 @@
 ### Исправлено
 - **Опция «Оставить UE открытым» при автономном запуске `Scripts/*.py`:**
   - Флаг `-ExecutePythonScript=` в Unreal Engine 5.8 всегда закрывает редактор сразу после выполнения скрипта. Теперь при включённой галочке **«Оставить UE открытым»** `execute_script_offline` запускает `UnrealEditor.exe` с `-ExecCmds=py exec(...)` и переменной окружения `UE_AI_AGENT_OFFLINE_WRAPPER` (без запятых/точек с запятой и без пробелов в пути), благодаря чему скрипт выполняется, отчёт возвращается в чат, а окно UE 5.8 остаётся открытым.
+
+### Изменено
+- Убраны компоненты браузерной версии (веб-чат, браузерный файловый менеджер, панель проектов и предварительная форма `settings.json`); оставлена только автономная программа для Windows и чистый упаковщик архива `UE_AI_Agent_Windows.zip`.
 
 ---
 
@@ -72,7 +200,7 @@
 - **Бесплатное чтение ссылок силами Python:**
   - Переключатель **«Читать ссылки из сообщения (URL)»** для локальной загрузки до 3 `http(s)://`-ссылок из сообщения, очистки HTML от скриптов/навигации стандартной библиотекой Python и показа кликабельных источников под ответом (без использования платного поиска Gemini API).
 - **Документация и версионирование:**
-  - Единая версия `v1.0.0` в `package.json`, окне программы, настройках, снимке контекста и интерфейсе экспорта.
+  - Единая версия `v1.0.0` в `package.json`, окне программы, настройках, снимке контекста и упаковщике архива.
   - Подробная инструкция для пользователей в корневом `README.md` и внутри скачиваемого `UE_AI_Agent_Windows.zip` (`ИНСТРУКЦИЯ.md`), включая 7 тестовых заданий для проверки всех функций.
 
 ### Безопасность
@@ -92,9 +220,9 @@
 
 ### 2. Куда вписывать новый номер версии
 При выпуске новой версии достаточно обновить номер в **четырёх местах**:
-1. В `package.json` → поле `"version": "1.1.2"`.
-2. В `src/utils/desktopAgentBundle.ts` → константа `export const APP_VERSION = '1.1.2';` (она сама обновит заголовок окна Python-программы, `settings.json`, `ИНСТРУКЦИЯ.md` внутри архива и заголовок вкладки «Для Windows»).
-3. В заголовке `README.md` (`v1.1.2`).
+1. В `package.json` → поле `"version": "1.3.1"`.
+2. В `src/utils/desktopAgentBundle.ts` → константа `export const APP_VERSION = '1.3.1';` (она сама обновит заголовок окна Python-программы, `settings.json`, `ИНСТРУКЦИЯ.md` внутри архива и заголовок упаковщика Windows-архива).
+3. В заголовке `README.md` (`v1.3.1`).
 4. В этом файле `CHANGELOG.md` — перенести пункты из `[В разработке / Идеи]` под новый заголовок `## [1.x.x] — ГГГГ-ММ-ДД`.
 
 ---
@@ -102,7 +230,7 @@
 ## Как впервые выложить проект на GitHub и сделать релиз `v1.0.0`
 
 1. **Скачайте проект и подготовьте готовый архив для Windows:**
-   - В работающей веб-оболочке откройте вкладку **«Для Windows»** и скачайте готовый архив **`UE_AI_Agent_Windows.zip`** (убедитесь, что в полях путей указаны нейтральные примеры, а не ваши личные пути, если хотите выложить архив публично — либо поправьте `settings.json` внутри архива перед публикацией).
+   - Нажмите кнопку **`Скачать UE_AI_Agent_Windows.zip`** в упаковщике Windows-версии (по умолчанию в `settings.json` уже заданы нейтральные пустые значения без ваших личных путей, чтобы архив можно было сразу публиковать).
 2. **Проверьте, что личные файлы не попадут в репозиторий:**
    - В файле `.gitignore` уже исключены `.env`, `settings.json`, `build.lock`, `_AIAgent/`, `node_modules/` и `UE_AI_Agent_Windows.zip` — ваш личный API-ключ и пути ПК не загрузятся на GitHub.
 3. **Создайте новый пустой репозиторий на GitHub:**

@@ -1,0 +1,2015 @@
+"""Unit-тесты второго канала Epic Unreal MCP (Этапы 1–4) для ai_agent.py."""
+from __future__ import annotations
+
+import http.server
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+
+def _load_agent_module():
+    env_path = os.environ.get("UE_AI_AGENT_PY_PATH", "").strip()
+    repo_root = Path(__file__).resolve().parent.parent
+    if env_path:
+        agent_path = Path(env_path)
+        cleanup_path = None
+    elif (repo_root / "ai_agent.py").is_file():
+        agent_path = repo_root / "ai_agent.py"
+        cleanup_path = None
+    else:
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8")
+        tmp_path = Path(tmp.name)
+        tmp.close()
+        res = subprocess.run(
+            [
+                "npx",
+                "--yes",
+                "tsx",
+                "-e",
+                "import { buildStandaloneAgentPy } from './src/utils/desktopAgentBundle.ts'; process.stdout.write(buildStandaloneAgentPy());",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        tmp_path.write_text(res.stdout, encoding="utf-8")
+        agent_path = tmp_path
+        cleanup_path = tmp_path
+
+    try:
+        spec = importlib.util.spec_from_file_location("ue_ai_agent_under_test", agent_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        if cleanup_path is not None:
+            cleanup_path.unlink(missing_ok=True)
+
+
+agent = _load_agent_module()
+
+
+class _ThreadedHttpServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+class _MockEpicMcpState:
+    def __init__(self, meta_mode: bool = True, sse_mode: bool = False):
+        self.meta_mode = meta_mode
+        self.sse_mode = sse_mode
+        self.session_counter = 0
+        self.active_session: str | None = None
+        self.expire_next_call = False
+        self.requests: list[dict] = []
+        self.tool_calls: list[dict] = []
+
+
+def _start_mock_epic_mcp_server(state: _MockEpicMcpState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            req = json.loads(raw)
+            state.requests.append(
+                {
+                    "method": req.get("method"),
+                    "session_id": self.headers.get("Mcp-Session-Id"),
+                    "params": req.get("params"),
+                }
+            )
+            method = req.get("method")
+            req_id = req.get("id")
+            sid = self.headers.get("Mcp-Session-Id")
+
+            if method == "initialize":
+                state.session_counter += 1
+                state.active_session = f"epic-sess-{state.session_counter}"
+                body = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {"listChanged": True}},
+                        "serverInfo": {"name": "UnrealMCP", "version": "5.8.0"},
+                    },
+                }
+                self._send_rpc(200, body, session_id=state.active_session)
+                return
+
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                if state.active_session:
+                    self.send_header("Mcp-Session-Id", state.active_session)
+                self.end_headers()
+                return
+
+            if state.expire_next_call and sid == state.active_session:
+                state.expire_next_call = False
+                err = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "Session expired"}}
+                raw_err = json.dumps(err).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw_err)))
+                self.end_headers()
+                self.wfile.write(raw_err)
+                return
+
+            if sid != state.active_session:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                msg = json.dumps({"error": {"message": "Invalid Mcp-Session-Id"}}).encode("utf-8")
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+                return
+
+            params = req.get("params") or {}
+            if method == "tools/list":
+                cursor = params.get("cursor")
+                if state.meta_mode:
+                    if not cursor:
+                        result = {
+                            "tools": [
+                                {"name": "list_toolsets", "description": "List toolsets", "inputSchema": {"type": "object", "properties": {}}},
+                                {"name": "describe_toolset", "description": "Describe toolset", "inputSchema": {"type": "object", "properties": {"toolset": {"type": "string"}}, "required": ["toolset"]}},
+                            ],
+                            "nextCursor": "page-2",
+                        }
+                    else:
+                        result = {
+                            "tools": [
+                                {
+                                    "name": "call_tool",
+                                    "description": "Call tool in toolset",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "name": {"type": "string"},
+                                            "arguments": {"type": "object"},
+                                        },
+                                        "required": ["name"],
+                                    },
+                                }
+                            ]
+                        }
+                else:
+                    if not cursor:
+                        result = {
+                            "tools": [
+                                {
+                                    "name": "NiagaraTools.get_emitters",
+                                    "description": "Inspect Niagara emitters",
+                                    "annotations": {"readOnlyHint": True},
+                                    "inputSchema": {"type": "object", "properties": {"asset": {"type": "string"}}},
+                                }
+                            ],
+                            "nextCursor": "p2",
+                        }
+                    else:
+                        result = {
+                            "tools": [
+                                {
+                                    "name": "NiagaraTools.add_module",
+                                    "description": "Add module to emitter",
+                                    "annotations": {"readOnlyHint": False},
+                                    "inputSchema": {"type": "object", "properties": {"module": {"type": "string"}}},
+                                }
+                            ]
+                        }
+                self._send_rpc(200, {"jsonrpc": "2.0", "id": req_id, "result": result})
+                return
+
+            if method == "tools/call":
+                name = params.get("name")
+                arguments = params.get("arguments") or {}
+                state.tool_calls.append({"name": name, "arguments": arguments})
+                result = self._handle_tool_call(name, arguments)
+                self._send_rpc(200, {"jsonrpc": "2.0", "id": req_id, "result": result})
+                return
+
+            self._send_rpc(200, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Method not found"}})
+
+        def _handle_tool_call(self, name: str, arguments: dict) -> dict:
+            if name == "list_toolsets":
+                data = [
+                    {"name": "BlueprintTools", "description": "Blueprint graph editing"},
+                    {"name": "MaterialTools", "description": "Material graph editing"},
+                    {"name": "ProgrammaticToolset", "description": "Batch execution"},
+                    {"name": "ToolsetRegistry.AgentSkillToolset", "description": "Built-in UE 5.8 skills"},
+                ]
+                return {"content": [{"type": "text", "text": json.dumps(data)}]}
+
+            if name == "describe_toolset":
+                ts = arguments.get("toolset")
+                if ts == "BlueprintTools":
+                    tools = [
+                        {
+                            "name": "BlueprintTools.get_nodes",
+                            "description": "List graph nodes",
+                            "annotations": {"readOnlyHint": True},
+                            "inputSchema": {"type": "object", "properties": {"asset_path": {"type": "string"}}},
+                        },
+                        {
+                            "name": "BlueprintTools.add_node",
+                            "description": "Add graph node",
+                            "annotations": {"readOnlyHint": False},
+                            "inputSchema": {"type": "object", "properties": {"node": {"type": "string"}}},
+                        },
+                    ]
+                    return {"content": [{"type": "text", "text": json.dumps({"tools": tools})}]}
+                if "AgentSkillToolset" in str(ts):
+                    tools = [
+                        {
+                            "name": "AgentSkillToolset.list_skills",
+                            "description": "List skills",
+                            "annotations": {"readOnlyHint": True},
+                            "inputSchema": {"type": "object", "properties": {}},
+                        },
+                        {
+                            "name": "AgentSkillToolset.read_skill",
+                            "description": "Read skill",
+                            "annotations": {"readOnlyHint": True},
+                            "inputSchema": {"type": "object", "properties": {"skill_name": {"type": "string"}}, "required": ["skill_name"]},
+                        },
+                    ]
+                    return {"content": [{"type": "text", "text": json.dumps({"tools": tools})}]}
+                return {"isError": True, "content": [{"type": "text", "text": f"Unknown toolset: {ts}"}]}
+
+            if name == "call_tool":
+                inner_name = arguments.get("name")
+                inner_args = arguments.get("arguments") or {}
+                if inner_name == "AgentSkillToolset.list_skills":
+                    return {"content": [{"type": "text", "text": json.dumps({"skills": ["blueprint-editing", "niagara-fx"]})}]}
+                if inner_name == "AgentSkillToolset.read_skill":
+                    return {"content": [{"type": "text", "text": f"Skill guide for {inner_args.get('skill_name')}"}]}
+                if inner_name == "BlueprintTools.add_node":
+                    return {
+                        "content": [
+                            {"type": "text", "text": json.dumps({"added": inner_args.get("node", "Node")})},
+                            {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+                        ]
+                    }
+                return {"content": [{"type": "text", "text": json.dumps({"called": inner_name, "args": inner_args})}]}
+
+            return {"content": [{"type": "text", "text": json.dumps({"direct_called": name, "args": arguments})}]}
+
+        def _send_rpc(self, status: int, body_obj: dict, session_id: str | None = None):
+            if state.sse_mode:
+                sse = (
+                    ": keepalive\n\n"
+                    'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+                    f"event: message\ndata: {json.dumps(body_obj)}\n\n"
+                ).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                if session_id:
+                    self.send_header("Mcp-Session-Id", session_id)
+                self.end_headers()
+                self.wfile.write(sse)
+            else:
+                raw = json.dumps(body_obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                if session_id:
+                    self.send_header("Mcp-Session-Id", session_id)
+                self.end_headers()
+                self.wfile.write(raw)
+
+    srv = _ThreadedHttpServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+
+
+class _MockGeminiServer:
+    def __init__(self, turns: list[list[dict]]):
+        self.turns = list(turns)
+        self.captured_requests: list[dict] = []
+
+    def start(self):
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                parent.captured_requests.append(body)
+                parts = parent.turns.pop(0) if parent.turns else [{"text": "Done"}]
+                resp = json.dumps({"candidates": [{"content": {"parts": parts}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv = _ThreadedHttpServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}/v1beta"
+
+
+class EpicMcpChannelTests(unittest.TestCase):
+    def setUp(self):
+        agent._EPIC_MCP_CLIENTS.clear()
+
+    def test_settings_defaults_and_local_url_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            s = agent.load_settings(base_dir)
+            self.assertTrue(s["mcp_channel_bridge"])
+            self.assertTrue(s["epic_mcp_enabled"])
+            self.assertEqual(s["epic_mcp_url"], "http://127.0.0.1:8000/mcp")
+            self.assertFalse(s["epic_mcp_notice_shown"])
+
+            # Existing settings without channel fields get .setdefault values
+            (base_dir / "settings.json").write_text(json.dumps({"active_project": "P1"}), encoding="utf-8")
+            s2 = agent.load_settings(base_dir)
+            self.assertTrue(s2["mcp_channel_bridge"])
+            self.assertTrue(s2["epic_mcp_enabled"])
+            self.assertEqual(s2["epic_mcp_url"], "http://127.0.0.1:8000/mcp")
+
+        url, host, port = agent.validate_local_epic_mcp_url("http://127.0.0.1:8000/mcp")
+        self.assertEqual((url, host, port), ("http://127.0.0.1:8000/mcp", "127.0.0.1", 8000))
+        agent.validate_local_epic_mcp_url("http://localhost:8000/mcp")
+        agent.validate_local_epic_mcp_url("http://[::1]:8000/mcp")
+        with self.assertRaises(ValueError):
+            agent.validate_local_epic_mcp_url("http://192.168.1.10:8000/mcp")
+        with self.assertRaises(ValueError):
+            agent.validate_local_epic_mcp_url("https://example.com/mcp")
+
+    def test_probe_status_and_dual_channel_formatting(self):
+        state = _MockEpicMcpState()
+        srv, epic_url = _start_mock_epic_mcp_server(state)
+        try:
+            disabled = agent.probe_epic_mcp_status(epic_url, enabled=False, timeout=0.6)
+            self.assertEqual(disabled["status"], "disabled")
+
+            avail = agent.probe_epic_mcp_status(epic_url, enabled=True, timeout=0.6)
+            self.assertEqual(avail["status"], "available")
+            # Lightweight probe must NOT call initialize!
+            self.assertEqual(state.requests, [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        offline = agent.probe_epic_mcp_status(epic_url, enabled=True, timeout=0.3)
+        self.assertEqual(offline["status"], "offline")
+
+        bridge_ok = {"status": "bridge_ready", "protocol": 2, "revision": 4, "port": 51234, "installed": True}
+        self.assertEqual(
+            agent.format_dual_channel_status(bridge_ok, {"enabled": True, "status": "available", "port": 8000}, 2, 4),
+            "UE 5.8: открыт (Мост v2.4 :51234 | Epic MCP :8000)",
+        )
+        self.assertEqual(
+            agent.format_dual_channel_status(bridge_ok, {"enabled": False, "status": "disabled", "port": 8000}, 2, 4),
+            "UE 5.8: открыт (Мост v2.4 :51234 | Epic MCP выкл)",
+        )
+        self.assertEqual(
+            agent.format_dual_channel_status({"status": "editor_closed", "installed": True}, {"enabled": True, "status": "offline", "port": 8000}, 2, 4),
+            "UE 5.8: закрыт (мост готов)",
+        )
+
+    def test_one_time_security_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            epic_info = {"enabled": True, "status": "available", "url": "http://127.0.0.1:8000/mcp", "port": 8000}
+            first = agent.maybe_record_epic_security_notice(base_dir, epic_info)
+            self.assertIsNotNone(first)
+            self.assertIn("127.0.0.1", first)
+            second = agent.maybe_record_epic_security_notice(base_dir, epic_info)
+            self.assertIsNone(second)
+
+    def test_epic_client_json_pagination_meta_tools_and_session_recovery(self):
+        state = _MockEpicMcpState(meta_mode=True, sse_mode=False)
+        srv, epic_url = _start_mock_epic_mcp_server(state)
+        try:
+            client = agent.EpicMcpClient(epic_url)
+            tools = client.list_tools()
+            self.assertEqual([t["name"] for t in tools], ["list_toolsets", "describe_toolset", "call_tool"])
+            # Cached on second call
+            self.assertEqual(len(client.list_tools()), 3)
+            init_count = sum(1 for r in state.requests if r["method"] == "initialize")
+            self.assertEqual(init_count, 1)
+
+            ts_res = client.list_toolsets_summary("Blueprint")
+            self.assertTrue(ts_res["ok"])
+            self.assertEqual(len(ts_res["data"]), 1)
+            self.assertEqual(ts_res["data"][0]["name"], "BlueprintTools")
+
+            desc_res = client.describe_toolset("BlueprintTools")
+            self.assertTrue(desc_res["ok"])
+            # Tool metadata cached for safety check
+            meta_ro = client.get_tool_meta("BlueprintTools.get_nodes")
+            self.assertIsNotNone(meta_ro)
+            self.assertTrue(meta_ro["annotations"]["readOnlyHint"])
+
+            # Simulate UE restart -> HTTP 404 stale session -> auto re-init + retry
+            state.expire_next_call = True
+            call_res = client.call_epic_tool("BlueprintTools.add_node", {"node": "Branch"})
+            self.assertTrue(call_res["ok"])
+            self.assertEqual(call_res["data"]["added"], "Branch")
+            self.assertEqual(call_res["image"]["mimeType"], "image/png")
+            init_count_after = sum(1 for r in state.requests if r["method"] == "initialize")
+            self.assertEqual(init_count_after, 2)
+
+            # Skill reading wrapper
+            skills_list = client.read_skill("")
+            self.assertTrue(skills_list["ok"])
+            self.assertIn("blueprint-editing", skills_list["data"]["skills"])
+            skill_doc = client.read_skill("blueprint-editing")
+            self.assertTrue(skill_doc["ok"])
+            self.assertIn("blueprint-editing", skill_doc["text"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_epic_client_sse_and_direct_tools_mode(self):
+        state = _MockEpicMcpState(meta_mode=False, sse_mode=True)
+        srv, epic_url = _start_mock_epic_mcp_server(state)
+        try:
+            client = agent.EpicMcpClient(epic_url)
+            summary = client.list_toolsets_summary()
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["mode"], "direct_tools")
+            self.assertIn("NiagaraTools", summary["toolsets"])
+            self.assertEqual(summary["toolsets"]["NiagaraTools"]["count"], 2)
+
+            desc = client.describe_toolset("NiagaraTools")
+            self.assertTrue(desc["ok"])
+            self.assertEqual(desc["count"], 2)
+
+            call = client.call_epic_tool("NiagaraTools.get_emitters", {"asset": "/Game/NS_Fire"})
+            self.assertTrue(call["ok"])
+            self.assertEqual(call["data"]["direct_called"], "NiagaraTools.get_emitters")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_safety_classification_rules(self):
+        self.assertTrue(agent.classify_epic_mcp_tool_safety("BlueprintTools.custom", {"annotations": {"readOnlyHint": True}})[0])
+        self.assertFalse(agent.classify_epic_mcp_tool_safety("BlueprintTools.custom", {"annotations": {"readOnlyHint": False}})[0])
+        for prefix in ("get_a", "list_a", "find_a", "search_a", "inspect_a", "read_a", "describe_a", "query_a", "check_a", "snapshot", "snapshot_scene"):
+            self.assertTrue(agent.classify_epic_mcp_tool_safety(f"SomeToolset.{prefix}")[0], msg=prefix)
+        self.assertTrue(agent.classify_epic_mcp_tool_safety("SemanticSearchToolset.semantic_query")[0])
+        self.assertTrue(agent.classify_epic_mcp_tool_safety("LogsToolset.get_recent_logs")[0])
+        self.assertFalse(agent.classify_epic_mcp_tool_safety("LogsToolset.clear_logs")[0])
+        self.assertFalse(agent.classify_epic_mcp_tool_safety("BlueprintTools.add_node")[0])
+        # ProgrammaticToolset MUST require confirmation even with readOnlyHint or get_ prefix
+        self.assertFalse(agent.classify_epic_mcp_tool_safety("ProgrammaticToolset.execute", {"annotations": {"readOnlyHint": True}})[0])
+        self.assertFalse(agent.classify_epic_mcp_tool_safety("ProgrammaticToolset.get_batch")[0])
+        # UE 5.8 PascalCase + dotted toolset names
+        self.assertTrue(agent.classify_epic_mcp_tool_safety("ToolsetRegistry.AgentSkillToolset.ListSkills")[0])
+        self.assertTrue(agent.classify_epic_mcp_tool_safety("ToolsetRegistry.AgentSkillToolset.GetSkills")[0])
+        self.assertTrue(agent.classify_epic_mcp_tool_safety("NiagaraToolsets.NiagaraToolset_Assets.GetAssetDiscoveryInfo")[0])
+        self.assertTrue(agent.classify_epic_mcp_tool_safety("NiagaraToolsets.NiagaraToolset_Assets.FindNiagaraScripts")[0])
+        self.assertTrue(agent.classify_epic_mcp_tool_safety("CustomPlugin.SemanticSearchToolset.QueryGraph")[0])
+        self.assertFalse(agent.classify_epic_mcp_tool_safety("ToolsetRegistry.AgentSkillToolset.CreateSkill")[0])
+        self.assertFalse(agent.classify_epic_mcp_tool_safety("ToolsetRegistry.AgentSkillToolset.UpdateSkill")[0])
+        self.assertFalse(agent.classify_epic_mcp_tool_safety("PCGToolset.PCGToolset.CreateGraph")[0])
+        self.assertFalse(agent.classify_epic_mcp_tool_safety("CustomPlugin.ProgrammaticToolset.Run")[0])
+
+    def test_ue58_real_call_tool_schema_and_agent_skills(self):
+        captured_calls: list[dict] = []
+
+        class UE58Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                method = req.get("method")
+                req_id = req.get("id")
+                if method == "initialize":
+                    body = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "UnrealMCP", "version": "5.8"}}}
+                    self._send(200, body, sid="ue58-sid")
+                    return
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if method == "tools/list":
+                    body = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "tools": [
+                                {"name": "list_toolsets", "inputSchema": {"type": "object", "properties": {}}},
+                                {"name": "describe_toolset", "inputSchema": {"type": "object", "properties": {"toolset_name": {"type": "string"}}, "required": ["toolset_name"]}},
+                                {
+                                    "name": "call_tool",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "toolset_name": {"type": "string"},
+                                            "tool_name": {"type": "string"},
+                                            "arguments": {"type": "object"},
+                                        },
+                                        "required": ["tool_name"],
+                                    },
+                                },
+                            ]
+                        },
+                    }
+                    self._send(200, body)
+                    return
+                if method == "tools/call":
+                    params = req.get("params") or {}
+                    name = params.get("name")
+                    arguments = params.get("arguments") or {}
+                    if name == "describe_toolset" and arguments.get("toolset_name") == "ToolsetRegistry.AgentSkillToolset":
+                        payload = {
+                            "name": "ToolsetRegistry.AgentSkillToolset",
+                            "version": "1.0",
+                            "tools": [
+                                {"name": "ToolsetRegistry.AgentSkillToolset.ListSkills", "inputSchema": {"type": "object"}},
+                                {
+                                    "name": "ToolsetRegistry.AgentSkillToolset.GetSkills",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {"skillPaths": {"type": "array", "items": {"type": "string"}}},
+                                        "required": ["skillPaths"],
+                                    },
+                                },
+                                {"name": "ToolsetRegistry.AgentSkillToolset.CreateSkill", "inputSchema": {"type": "object"}},
+                            ],
+                        }
+                        self._send(200, {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}})
+                        return
+                    if name == "call_tool":
+                        captured_calls.append(arguments)
+                        ts_name = arguments.get("toolset_name")
+                        fn_name = arguments.get("tool_name")
+                        inner_args = arguments.get("arguments") or {}
+                        if ts_name == "ToolsetRegistry.AgentSkillToolset" and fn_name == "ListSkills":
+                            self._send(200, {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"returnValue": {"/Game/Skills/PCG.PCG_C": "PCG guide"}})}]}})
+                            return
+                        if ts_name == "ToolsetRegistry.AgentSkillToolset" and fn_name == "GetSkills":
+                            paths = inner_args.get("skillPaths")
+                            if not isinstance(paths, list):
+                                self._send(200, {"jsonrpc": "2.0", "id": req_id, "result": {"isError": True, "content": [{"type": "text", "text": "skillPaths must be array"}]}})
+                                return
+                            self._send(200, {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"returnValue": {paths[0]: {"instructions": "Use PCG"}}})}]}})
+                            return
+                        self._send(200, {"jsonrpc": "2.0", "id": req_id, "result": {"isError": True, "content": [{"type": "text", "text": f"Tool '{ts_name}.{fn_name}' not found"}]}})
+                        return
+
+            def _send(self, code: int, obj: dict, sid: str | None = None):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                if sid:
+                    self.send_header("Mcp-Session-Id", sid)
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = _ThreadedHttpServer(("127.0.0.1", 0), UE58Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            client = agent.EpicMcpClient(f"http://127.0.0.1:{srv.server_address[1]}/mcp")
+            list_res = client.read_skill("")
+            self.assertTrue(list_res["ok"])
+            self.assertIn("/Game/Skills/PCG.PCG_C", list_res["data"]["returnValue"])
+            self.assertEqual(
+                captured_calls[-1],
+                {"toolset_name": "ToolsetRegistry.AgentSkillToolset", "tool_name": "ListSkills", "arguments": {}},
+            )
+
+            get_res = client.read_skill("/Game/Skills/PCG.PCG_C")
+            self.assertTrue(get_res["ok"])
+            self.assertEqual(
+                captured_calls[-1],
+                {
+                    "toolset_name": "ToolsetRegistry.AgentSkillToolset",
+                    "tool_name": "GetSkills",
+                    "arguments": {"skillPaths": ["/Game/Skills/PCG.PCG_C"]},
+                },
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_mcp_loop_confirm_writes_and_graceful_degradation(self):
+        state = _MockEpicMcpState(meta_mode=True, sse_mode=False)
+        srv, epic_url = _start_mock_epic_mcp_server(state)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                base_dir = root / "_agent"
+                proj_dir = root / "Proj"
+                proj_dir.mkdir()
+                base_dir.mkdir()
+                (proj_dir / "Test.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+
+                # 1. confirm_writes: read tools run freely; add_node declined; ProgrammaticToolset declined
+                gemini_turns = [
+                    [
+                        {"functionCall": {"name": "epic_mcp_list_toolsets", "args": {"filter": ""}}},
+                        {"functionCall": {"name": "epic_mcp_describe_toolset", "args": {"toolset_or_tools": "BlueprintTools"}}},
+                    ],
+                    [
+                        {"functionCall": {"name": "epic_mcp_call_tool", "args": {"tool_name": "BlueprintTools.get_nodes", "arguments_json": "{}"}}},
+                        {"functionCall": {"name": "epic_mcp_call_tool", "args": {"tool_name": "BlueprintTools.add_node", "arguments_json": "{\"node\": \"Branch\"}"}}},
+                        {"functionCall": {"name": "epic_mcp_call_tool", "args": {"tool_name": "ProgrammaticToolset.run", "arguments_json": "{}"}}},
+                    ],
+                    [{"text": "Готово с учётом отмены."}],
+                ]
+                gem_srv = _MockGeminiServer(gemini_turns)
+                gem_http, gem_url = gem_srv.start()
+                try:
+                    confirmations: list[str] = []
+
+                    def deny_writes(fn_label, _args):
+                        confirmations.append(fn_label)
+                        return False
+
+                    res = agent.request_gemini_mcp_loop(
+                        "fake-key",
+                        "gemini-4-hydrogen",
+                        "TestProj",
+                        proj_dir,
+                        base_dir,
+                        [],
+                        "Проверь блюпринт",
+                        False,
+                        mcp_policy="confirm_writes",
+                        confirm_fn=deny_writes,
+                        endpoint_base=gem_url,
+                        epic_mcp_enabled=True,
+                        epic_mcp_url=epic_url,
+                    )
+                    self.assertEqual(res["reply"], "Готово с учётом отмены.")
+                    # Only the 2 mutating calls should trigger confirmation (NOT list/describe/get_nodes)
+                    self.assertEqual(len(confirmations), 2)
+                    self.assertTrue(any("BlueprintTools.add_node" in c for c in confirmations))
+                    self.assertTrue(any("ProgrammaticToolset.run" in c for c in confirmations))
+                    # Verify Gemini received epic_mcp_* declarations
+                    decl_names = [d["name"] for d in gem_srv.captured_requests[0]["tools"][0]["functionDeclarations"]]
+                    self.assertIn("epic_mcp_list_toolsets", decl_names)
+                    self.assertIn("epic_mcp_describe_toolset", decl_names)
+                    self.assertIn("epic_mcp_call_tool", decl_names)
+                    self.assertIn("epic_mcp_read_skill", decl_names)
+                finally:
+                    gem_http.shutdown()
+                    gem_http.server_close()
+
+                # 2. confirm_writes approved -> image inlineData forwarded to Gemini
+                gem_srv2 = _MockGeminiServer(
+                    [
+                        [{"functionCall": {"name": "epic_mcp_call_tool", "args": {"tool_name": "BlueprintTools.add_node", "arguments_json": "{\"node\": \"Print\"}"}}}],
+                        [{"text": "Узел добавлен."}],
+                    ]
+                )
+                gem_http2, gem_url2 = gem_srv2.start()
+                try:
+                    res2 = agent.request_gemini_mcp_loop(
+                        "fake-key",
+                        "gemini-4-hydrogen",
+                        "TestProj",
+                        proj_dir,
+                        base_dir,
+                        [],
+                        "Добавь Print",
+                        False,
+                        mcp_policy="confirm_writes",
+                        confirm_fn=lambda _n, _a: True,
+                        endpoint_base=gem_url2,
+                        epic_mcp_enabled=True,
+                        epic_mcp_url=epic_url,
+                    )
+                    self.assertEqual(res2["reply"], "Узел добавлен.")
+                    second_req_parts = gem_srv2.captured_requests[1]["contents"][-1]["parts"]
+                    self.assertTrue(any("inlineData" in p for p in second_req_parts))
+                finally:
+                    gem_http2.shutdown()
+                    gem_http2.server_close()
+
+                # 3. auto_scene runs mutating Epic MCP tool without confirm_fn
+                gem_srv_auto = _MockGeminiServer(
+                    [
+                        [{"functionCall": {"name": "epic_mcp_call_tool", "args": {"tool_name": "BlueprintTools.add_node", "arguments_json": "{\"node\": \"Sequence\"}"}}}],
+                        [{"text": "Выполнено в auto_scene."}],
+                    ]
+                )
+                gem_http_auto, gem_url_auto = gem_srv_auto.start()
+                try:
+                    auto_prompts: list[str] = []
+                    res_auto = agent.request_gemini_mcp_loop(
+                        "fake-key",
+                        "gemini-4-hydrogen",
+                        "TestProj",
+                        proj_dir,
+                        base_dir,
+                        [],
+                        "Добавь Sequence",
+                        False,
+                        mcp_policy="auto_scene",
+                        confirm_fn=lambda n, _a: (auto_prompts.append(n) or True),
+                        endpoint_base=gem_url_auto,
+                        epic_mcp_enabled=True,
+                        epic_mcp_url=epic_url,
+                    )
+                    self.assertEqual(res_auto["reply"], "Выполнено в auto_scene.")
+                    self.assertEqual(auto_prompts, [])
+                finally:
+                    gem_http_auto.shutdown()
+                    gem_http_auto.server_close()
+
+                # 4. Graceful degradation when Epic MCP disabled
+                gem_srv3 = _MockGeminiServer([[{"text": "Только локальные файлы."}]])
+                gem_http3, gem_url3 = gem_srv3.start()
+                try:
+                    res3 = agent.request_gemini_mcp_loop(
+                        "fake-key",
+                        "gemini-4-hydrogen",
+                        "TestProj",
+                        proj_dir,
+                        base_dir,
+                        [],
+                        "Осмотри проект",
+                        False,
+                        endpoint_base=gem_url3,
+                        epic_mcp_enabled=False,
+                        epic_mcp_url=epic_url,
+                    )
+                    self.assertEqual(res3["reply"], "Только локальные файлы.")
+                    decl_names3 = [d["name"] for d in gem_srv3.captured_requests[0]["tools"][0]["functionDeclarations"]]
+                    self.assertNotIn("epic_mcp_call_tool", decl_names3)
+                finally:
+                    gem_http3.shutdown()
+                    gem_http3.server_close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_describe_toolset_auto_fallback_to_parent(self):
+        # 1. UE 5.8 dotted toolset (A.B.Method -> A.B) + A.B without extra call + nonexistent X.Y.Z
+        describe_queries: list[str] = []
+
+        class DottedToolsetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                method = req.get("method")
+                req_id = req.get("id")
+                if method == "initialize":
+                    self._send(200, {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-11-25", "capabilities": {}}}, sid="fb-sid")
+                    return
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if method == "tools/list":
+                    self._send(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "tools": [
+                                    {"name": "list_toolsets", "inputSchema": {"type": "object", "properties": {}}},
+                                    {"name": "describe_toolset", "inputSchema": {"type": "object", "properties": {"toolset_name": {"type": "string"}}, "required": ["toolset_name"]}},
+                                    {"name": "call_tool", "inputSchema": {"type": "object", "properties": {"toolset_name": {"type": "string"}, "tool_name": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["tool_name"]}},
+                                ]
+                            },
+                        },
+                    )
+                    return
+                if method == "tools/call":
+                    params = req.get("params") or {}
+                    name = params.get("name")
+                    arguments = params.get("arguments") or {}
+                    if name == "describe_toolset":
+                        ts = str(arguments.get("toolset_name") or "")
+                        describe_queries.append(ts)
+                        if ts == "PCGToolset.PCGToolset":
+                            payload = {
+                                "name": "PCGToolset.PCGToolset",
+                                "tools": [
+                                    {"name": "PCGToolset.PCGToolset.GetGraph", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object"}},
+                                    {"name": "PCGToolset.PCGToolset.CreateGraph", "annotations": {"readOnlyHint": False}, "inputSchema": {"type": "object"}},
+                                ],
+                            }
+                            self._send(200, {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}})
+                            return
+                        if ts == "BlueprintTools":
+                            payload = {
+                                "name": "BlueprintTools",
+                                "tools": [
+                                    {"name": "BlueprintTools.get_nodes", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object"}},
+                                ],
+                            }
+                            self._send(200, {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}})
+                            return
+                        self._send(200, {"jsonrpc": "2.0", "id": req_id, "result": {"isError": True, "content": [{"type": "text", "text": f"Unknown toolset: {ts}"}]}})
+                        return
+                    if name == "call_tool":
+                        self._send(200, {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"ok": True})}]}})
+                        return
+
+            def _send(self, code: int, obj: dict, sid: str | None = None):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                if sid:
+                    self.send_header("Mcp-Session-Id", sid)
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = _ThreadedHttpServer(("127.0.0.1", 0), DottedToolsetHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            epic_url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+            client = agent.EpicMcpClient(epic_url)
+
+            # 1a. Valid A.B succeeds on first try without fallback
+            direct_ok = client.describe_toolset("PCGToolset.PCGToolset")
+            self.assertTrue(direct_ok["ok"])
+            self.assertNotIn("fallback_from", direct_ok)
+            self.assertEqual(describe_queries, ["PCGToolset.PCGToolset"])
+
+            # 1b. Method name A.B.Method falls back automatically to A.B and caches all tools
+            describe_queries.clear()
+            client._described_tools.clear()
+            client._toolset_of_tool.clear()
+            fb_ok = client.describe_toolset("PCGToolset.PCGToolset.CreateGraph")
+            self.assertTrue(fb_ok["ok"])
+            self.assertEqual(fb_ok.get("fallback_from"), "PCGToolset.PCGToolset.CreateGraph")
+            self.assertEqual(fb_ok.get("resolved_toolset"), "PCGToolset.PCGToolset")
+            self.assertEqual(describe_queries, ["PCGToolset.PCGToolset.CreateGraph", "PCGToolset.PCGToolset"])
+            self.assertIsNotNone(client.get_tool_meta("PCGToolset.PCGToolset.CreateGraph"))
+            self.assertIsNotNone(client.get_tool_meta("PCGToolset.PCGToolset.GetGraph"))
+
+            # 1c. Comma-separated mixed items (A.B.Method, A.Method) resolve both via fallback
+            describe_queries.clear()
+            batch = client.describe_toolset("PCGToolset.PCGToolset.CreateGraph, BlueprintTools.get_nodes")
+            self.assertTrue(batch["ok"])
+            self.assertEqual(len(batch["results"]), 2)
+            self.assertEqual(batch["results"][0]["resolved_toolset"], "PCGToolset.PCGToolset")
+            self.assertEqual(batch["results"][1]["resolved_toolset"], "BlueprintTools")
+
+            # 1d. Nonexistent X.Y.Z returns error mentioning both tried names
+            describe_queries.clear()
+            missing = client.describe_toolset("Unknown.Group.Method")
+            self.assertFalse(missing["ok"])
+            self.assertEqual(missing.get("fallback_tried"), "Unknown.Group")
+            self.assertIn("Unknown.Group", missing.get("error", ""))
+            self.assertEqual(describe_queries, ["Unknown.Group.Method", "Unknown.Group"])
+
+            # 1e. End-to-end Gemini loop: calling epic_mcp_describe_toolset("PCGToolset.PCGToolset.CreateGraph") succeeds in 1 step
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                base_dir = root / "_agent"
+                proj_dir = root / "Proj"
+                base_dir.mkdir()
+                proj_dir.mkdir()
+                (proj_dir / "Test.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+
+                gem_srv = _MockGeminiServer(
+                    [
+                        [{"functionCall": {"name": "epic_mcp_describe_toolset", "args": {"toolset_or_tools": "PCGToolset.PCGToolset.CreateGraph"}}}],
+                        [{"text": "Схема получена через авто-фолбэк."}],
+                    ]
+                )
+                gem_http, gem_url = gem_srv.start()
+                try:
+                    loop_res = agent.request_gemini_mcp_loop(
+                        "fake-key",
+                        "gemini-4-hydrogen",
+                        "TestProj",
+                        proj_dir,
+                        base_dir,
+                        [],
+                        "Опиши CreateGraph",
+                        False,
+                        endpoint_base=gem_url,
+                        epic_mcp_enabled=True,
+                        epic_mcp_url=epic_url,
+                    )
+                    self.assertEqual(loop_res["reply"], "Схема получена через авто-фолбэк.")
+                    self.assertEqual(len(loop_res["toolLog"]), 1)
+                    self.assertIn("OK", loop_res["toolLog"][0])
+                    fn_resp = gem_srv.captured_requests[1]["contents"][-1]["parts"][0]["functionResponse"]["response"]["result"]
+                    self.assertTrue(fn_resp["ok"])
+                    self.assertEqual(fn_resp["resolved_toolset"], "PCGToolset.PCGToolset")
+                finally:
+                    gem_http.shutdown()
+                    gem_http.server_close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. Direct tools mode fallback (NiagaraTools.NonExistentMethod -> NiagaraTools)
+        state_direct = _MockEpicMcpState(meta_mode=False, sse_mode=False)
+        srv_d, url_d = _start_mock_epic_mcp_server(state_direct)
+        try:
+            client_d = agent.EpicMcpClient(url_d)
+            fb_direct = client_d.describe_toolset("NiagaraTools.UnknownMethod")
+            self.assertTrue(fb_direct["ok"])
+            self.assertEqual(fb_direct.get("fallback_from"), "NiagaraTools.UnknownMethod")
+            self.assertEqual(fb_direct.get("resolved_toolset"), "NiagaraTools")
+            self.assertEqual(fb_direct["count"], 2)
+        finally:
+            srv_d.shutdown()
+            srv_d.server_close()
+
+    def test_mcp_channel_toggles_all_combinations(self):
+        epic_state = _MockEpicMcpState(meta_mode=True, sse_mode=False)
+        epic_srv, epic_url = _start_mock_epic_mcp_server(epic_state)
+
+        bridge_requests: list[str] = []
+        bridge_token = "test-bridge-token"
+
+        class MockBridgeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_GET(self):
+                if self.headers.get("Authorization") != f"Bearer {bridge_token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                bridge_requests.append(self.path)
+                if self.path == "/health":
+                    body = {"ok": True, "protocol": 2, "revision": 4, "tools_count": 2, "pid": 1234}
+                elif self.path == "/tools":
+                    body = {
+                        "tools": [
+                            {
+                                "name": "ue_get_level_actors",
+                                "description": "List actors",
+                                "parameters": {"type": "OBJECT", "properties": {}},
+                            },
+                            {
+                                "name": "ue_spawn_actor",
+                                "description": "Spawn actor",
+                                "parameters": {"type": "OBJECT", "properties": {}},
+                            },
+                        ]
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        bridge_srv = _ThreadedHttpServer(("127.0.0.1", 0), MockBridgeHandler)
+        threading.Thread(target=bridge_srv.serve_forever, daemon=True).start()
+        bridge_port = bridge_srv.server_address[1]
+
+        # Track TCP connection attempts to epic_url port when Epic MCP is disabled
+        epic_port = int(epic_url.rsplit(":", 1)[1].split("/", 1)[0])
+        socket_hits: list[int] = []
+        orig_create_conn = agent.socket.create_connection
+
+        def spy_create_connection(addr, *args, **kwargs):
+            if isinstance(addr, tuple) and len(addr) >= 2 and int(addr[1]) == epic_port:
+                socket_hits.append(int(addr[1]))
+            return orig_create_conn(addr, *args, **kwargs)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                base_dir = root / "_agent"
+                proj_dir = root / "Proj"
+                base_dir.mkdir()
+                proj_dir.mkdir()
+                (proj_dir / "Test.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+                (base_dir / ".env").write_text(f"UE_BRIDGE_TOKEN={bridge_token}\n", encoding="utf-8")
+                (proj_dir / "_AIAgent").mkdir(parents=True, exist_ok=True)
+                (proj_dir / "_AIAgent" / "bridge_state.json").write_text(
+                    json.dumps({"port": bridge_port, "project_root": str(proj_dir.resolve())}),
+                    encoding="utf-8",
+                )
+                logs_dir = proj_dir / "Saved" / "Logs"
+                logs_dir.mkdir(parents=True, exist_ok=True)
+                (logs_dir / "Test.log").write_text("LogInit: Engine Ready\nLogTemp: OK\n", encoding="utf-8")
+
+                # Status formatting when Channel 1 disabled
+                self.assertEqual(
+                    agent.format_dual_channel_status(
+                        {"enabled": False, "status": "disabled", "editor_running": True},
+                        {"enabled": False, "status": "disabled", "port": 8000},
+                        2,
+                        4,
+                        bridge_channel_enabled=False,
+                    ),
+                    "UE 5.8: открыт (Мост выкл | Epic MCP выкл)",
+                )
+                self.assertEqual(
+                    agent.format_dual_channel_status(
+                        {"enabled": False, "status": "disabled", "editor_running": False},
+                        {"enabled": True, "status": "available", "port": 8000},
+                        2,
+                        4,
+                        bridge_channel_enabled=False,
+                    ),
+                    "UE 5.8: закрыт (Мост выкл | Epic MCP :8000)",
+                )
+
+                agent.socket.create_connection = spy_create_connection
+                try:
+                    # 1. Both channels enabled -> project_* + ue_* + epic_mcp_*
+                    decls_11, _bp, _ep = agent._collect_mcp_function_declarations(
+                        proj_dir, base_dir, epic_enabled=True, epic_url=epic_url, bridge_enabled=True
+                    )
+                    names_11 = {d["name"] for d in decls_11}
+                    self.assertIn("project_read_file", names_11)
+                    self.assertIn("ue_get_level_actors", names_11)
+                    self.assertIn("ue_spawn_actor", names_11)
+                    self.assertIn("epic_mcp_call_tool", names_11)
+                    self.assertEqual(len(socket_hits), 1)
+
+                    # 2. Only Channel 1 enabled (Epic OFF) -> NO :8000 probe!
+                    socket_hits.clear()
+                    bridge_requests.clear()
+                    gem_srv_10 = _MockGeminiServer([[{"text": "Только Канал 1."}]])
+                    gem_http_10, gem_url_10 = gem_srv_10.start()
+                    try:
+                        res_10 = agent.request_gemini_mcp_loop(
+                            "fake-key",
+                            "gemini-4-hydrogen",
+                            "TestProj",
+                            proj_dir,
+                            base_dir,
+                            [],
+                            "Осмотри сцену",
+                            False,
+                            endpoint_base=gem_url_10,
+                            bridge_channel_enabled=True,
+                            epic_mcp_enabled=False,
+                            epic_mcp_url=epic_url,
+                        )
+                        self.assertEqual(res_10["reply"], "Только Канал 1.")
+                        self.assertEqual(socket_hits, [])
+                        decl_10 = {d["name"] for d in gem_srv_10.captured_requests[0]["tools"][0]["functionDeclarations"]}
+                        self.assertIn("ue_get_level_actors", decl_10)
+                        self.assertIn("project_read_file", decl_10)
+                        self.assertNotIn("epic_mcp_call_tool", decl_10)
+                        sys_10 = gem_srv_10.captured_requests[0]["systemInstruction"]["parts"][0]["text"]
+                        self.assertIn("epic_mcp_enabled=false", sys_10)
+                        self.assertIn("ПОДКЛЮЧЁН", sys_10)
+                    finally:
+                        gem_http_10.shutdown()
+                        gem_http_10.server_close()
+
+                    # 3. Only Channel 2 enabled (Bridge OFF) -> NO bridge HTTP requests, keeps ue_get_output_log + project_* + epic_mcp_*
+                    socket_hits.clear()
+                    bridge_requests.clear()
+                    gem_srv_01 = _MockGeminiServer([[{"text": "Только Канал 2."}]])
+                    gem_http_01, gem_url_01 = gem_srv_01.start()
+                    try:
+                        res_01 = agent.request_gemini_mcp_loop(
+                            "fake-key",
+                            "gemini-4-hydrogen",
+                            "TestProj",
+                            proj_dir,
+                            base_dir,
+                            [],
+                            "Список toolsets",
+                            False,
+                            endpoint_base=gem_url_01,
+                            bridge_channel_enabled=False,
+                            epic_mcp_enabled=True,
+                            epic_mcp_url=epic_url,
+                        )
+                        self.assertEqual(res_01["reply"], "Только Канал 2.")
+                        self.assertEqual(bridge_requests, [])
+                        self.assertGreaterEqual(len(socket_hits), 1)
+                        decl_01 = {d["name"] for d in gem_srv_01.captured_requests[0]["tools"][0]["functionDeclarations"]}
+                        self.assertEqual(
+                            decl_01,
+                            {
+                                "project_list_files",
+                                "project_read_file",
+                                "project_propose_patch",
+                                "project_enable_geometry_plugin",
+                                "ue_get_output_log",
+                                "epic_mcp_list_toolsets",
+                                "epic_mcp_describe_toolset",
+                                "epic_mcp_call_tool",
+                                "epic_mcp_read_skill",
+                            },
+                        )
+                        sys_01 = gem_srv_01.captured_requests[0]["systemInstruction"]["parts"][0]["text"]
+                        self.assertIn("mcp_channel_bridge=false", sys_01)
+                        self.assertIn("ПОДКЛЮЧЁН", sys_01)
+                        self.assertIn("Предзагруженный каталог Epic Unreal MCP", sys_01)
+                    finally:
+                        gem_http_01.shutdown()
+                        gem_http_01.server_close()
+
+                    # 4. Both disabled -> ONLY project_* + local ue_get_output_log; zero :8000 or bridge requests; ue_get_output_log works locally and ue_spawn_actor is blocked
+                    socket_hits.clear()
+                    bridge_requests.clear()
+                    (base_dir / "settings.json").write_text(
+                        json.dumps({"mcp_channel_bridge": False, "epic_mcp_enabled": False, "epic_mcp_url": epic_url}),
+                        encoding="utf-8",
+                    )
+                    gem_srv_00 = _MockGeminiServer(
+                        [
+                            [
+                                {"functionCall": {"name": "ue_get_output_log", "args": {"max_lines": 20}}},
+                                {"functionCall": {"name": "ue_spawn_actor", "args": {}}},
+                            ],
+                            [{"text": "Локальный режим отработал."}],
+                        ]
+                    )
+                    gem_http_00, gem_url_00 = gem_srv_00.start()
+                    try:
+                        res_00 = agent.request_gemini_mcp_loop(
+                            "fake-key",
+                            "gemini-4-hydrogen",
+                            "TestProj",
+                            proj_dir,
+                            base_dir,
+                            [],
+                            "Прочитай лог",
+                            False,
+                            mcp_policy="auto_scene",
+                            endpoint_base=gem_url_00,
+                        )
+                        self.assertEqual(res_00["reply"], "Локальный режим отработал.")
+                        self.assertEqual(socket_hits, [])
+                        self.assertEqual(bridge_requests, [])
+                        decl_00 = {d["name"] for d in gem_srv_00.captured_requests[0]["tools"][0]["functionDeclarations"]}
+                        self.assertEqual(
+                            decl_00,
+                            {
+                                "project_list_files",
+                                "project_read_file",
+                                "project_propose_patch",
+                                "project_enable_geometry_plugin",
+                                "ue_get_output_log",
+                            },
+                        )
+                        sys_00 = gem_srv_00.captured_requests[0]["systemInstruction"]["parts"][0]["text"]
+                        self.assertIn("mcp_channel_bridge=false", sys_00)
+                        self.assertIn("epic_mcp_enabled=false", sys_00)
+                        fn_parts = gem_srv_00.captured_requests[1]["contents"][-1]["parts"]
+                        log_resp = fn_parts[0]["functionResponse"]["response"]["result"]
+                        spawn_resp = fn_parts[1]["functionResponse"]["response"]["result"]
+                        self.assertTrue(log_resp["ok"])
+                        self.assertEqual(log_resp["mode"], "local_fallback")
+                        self.assertIn("Engine Ready", log_resp["tail"])
+                        self.assertFalse(spawn_resp["ok"])
+                        self.assertIn("mcp_channel_bridge=false", spawn_resp["error"])
+                    finally:
+                        gem_http_00.shutdown()
+                        gem_http_00.server_close()
+                finally:
+                    agent.socket.create_connection = orig_create_conn
+        finally:
+            bridge_srv.shutdown()
+            bridge_srv.server_close()
+            epic_srv.shutdown()
+            epic_srv.server_close()
+
+    def test_mcp_thinking_forced_to_low_while_plan_code_preserve_effort(self):
+        # Plan / Code keep user effort (XHIGH on gemini-4-hydrogen)
+        self.assertEqual(agent.resolve_thinking_config("gemini-4-hydrogen", True, "XHIGH"), {"thinkingLevel": "XHIGH"})
+        # MCP steps always resolve to LOW when enabled (and MINIMAL on gemini-3-flash-lite when disabled)
+        self.assertEqual(agent.resolve_mcp_thinking_config("gemini-4-hydrogen", True), {"thinkingLevel": "LOW"})
+        self.assertEqual(agent.resolve_mcp_thinking_config("gemini-3-flash-lite", False), {"thinkingLevel": "MINIMAL"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = root / "_agent"
+            proj_dir = root / "Proj"
+            base_dir.mkdir()
+            proj_dir.mkdir()
+            (proj_dir / "Test.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+
+            gem_srv = _MockGeminiServer([[{"text": "Быстрый ответ в MCP."}]])
+            gem_http, gem_url = gem_srv.start()
+            try:
+                res = agent.request_gemini_mcp_loop(
+                    "fake-key",
+                    "gemini-4-hydrogen",
+                    "TestProj",
+                    proj_dir,
+                    base_dir,
+                    [],
+                    "Покажи статус",
+                    False,
+                    thinking_enabled=True,
+                    thinking_effort="XHIGH",
+                    endpoint_base=gem_url,
+                    bridge_channel_enabled=False,
+                    epic_mcp_enabled=False,
+                )
+                self.assertEqual(res["reply"], "Быстрый ответ в MCP.")
+                sent_gen_cfg = gem_srv.captured_requests[0]["generationConfig"]
+                self.assertEqual(sent_gen_cfg["thinkingConfig"], {"thinkingLevel": "LOW"})
+            finally:
+                gem_http.shutdown()
+                gem_http.server_close()
+
+    def test_compact_mcp_turn_contents_preserves_recent_and_signatures(self):
+        big_payload = {"ok": True, "path": "/Game/Test", "items": ["x" * 300 for _ in range(10)]}
+        turns: list[dict] = [{"role": "user", "parts": [{"text": "Начальный промпт"}]}]
+        for step in range(1, 5):
+            turns.append(
+                {
+                    "role": "model",
+                    "parts": [
+                        {"thoughtSignature": f"sig-{step}", "functionCall": {"name": "ue_capture_viewport", "args": {"step": step}}}
+                    ],
+                }
+            )
+            turns.append(
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"name": "ue_capture_viewport", "response": {"result": dict(big_payload, step=step)}}},
+                        {"inlineData": {"mimeType": "image/jpeg", "data": f"img-{step}"}},
+                    ],
+                }
+            )
+
+        compacted = agent.compact_mcp_turn_contents(turns, keep_recent_tool_turns=2, max_old_chars=600)
+        self.assertEqual(len(compacted), len(turns))
+        self.assertEqual(compacted[0]["parts"][0]["text"], "Начальный промпт")
+
+        # All model turns and thoughtSignatures stay intact
+        for step in range(1, 5):
+            model_turn = compacted[2 * step - 1]
+            self.assertEqual(model_turn["role"], "model")
+            self.assertEqual(model_turn["parts"][0]["thoughtSignature"], f"sig-{step}")
+
+        # Older 2 tool-response turns (indices 2, 4) have screenshots replaced and large results compacted
+        for old_idx in (2, 4):
+            parts = compacted[old_idx]["parts"]
+            self.assertFalse(any("inlineData" in p for p in parts))
+            self.assertTrue(any("Скриншот вьюпорта с раннего шага" in p.get("text", "") for p in parts))
+            fr_res = parts[0]["functionResponse"]["response"]["result"]
+            self.assertTrue(fr_res.get("_compacted"))
+            self.assertEqual(fr_res.get("path"), "/Game/Test")
+
+        # Last 2 tool-response turns (indices 6, 8) keep full payload + inlineData
+        for recent_idx, expected_img in ((6, "img-3"), (8, "img-4")):
+            parts = compacted[recent_idx]["parts"]
+            self.assertTrue(any(p.get("inlineData", {}).get("data") == expected_img for p in parts))
+            fr_res = parts[0]["functionResponse"]["response"]["result"]
+            self.assertNotIn("_compacted", fr_res)
+            self.assertEqual(len(fr_res["items"]), 10)
+
+    def test_keepalive_pool_reuse_reconnect_and_early_sse_termination(self):
+        conn_count = 0
+        close_after_first = {"flag": False}
+
+        class KeepAliveServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args):
+                return
+
+            def setup(self):
+                nonlocal conn_count
+                conn_count += 1
+                super().setup()
+
+            def do_GET(self):
+                if self.path == "/sse":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    evt = b'event: message\ndata: {"jsonrpc":"2.0","id":77,"result":{"fast":true}}\n\n'
+                    chunk = f"{len(evt):x}\r\n".encode("ascii") + evt + b"\r\n"
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    # Keep stream open for a long time; client must NOT wait for EOF!
+                    time.sleep(3.0)
+                    self.close_connection = True
+                    return
+
+                body = json.dumps({"ok": True, "conn_count": conn_count}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                if close_after_first["flag"]:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = KeepAliveServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        pool = agent._HttpKeepAlivePool()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            st1, _h1, b1 = pool.request("GET", f"{base}/ping", timeout=2.0)
+            st2, _h2, b2 = pool.request("GET", f"{base}/ping", timeout=2.0)
+            st3, _h3, b3 = pool.request("GET", f"{base}/ping", timeout=2.0)
+            self.assertEqual((st1, st2, st3), (200, 200, 200))
+            self.assertEqual(conn_count, 1)
+            self.assertEqual(json.loads(b3.decode("utf-8"))["conn_count"], 1)
+
+            # Force server to close connection on next response -> next request opens new one cleanly
+            close_after_first["flag"] = True
+            st4, _h4, _b4 = pool.request("GET", f"{base}/ping", timeout=2.0)
+            self.assertEqual(st4, 200)
+            close_after_first["flag"] = False
+            st5, _h5, _b5 = pool.request("GET", f"{base}/ping", timeout=2.0)
+            self.assertEqual(st5, 200)
+            self.assertEqual(conn_count, 2)
+
+            # Early SSE termination: must return right after event id=77 without waiting 3.0s
+            t0 = time.monotonic()
+            st_sse, _hsse, raw_sse = pool.request("GET", f"{base}/sse", timeout=5.0, stream_sse=True, sse_req_id=77)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(st_sse, 200)
+            self.assertLess(elapsed, 1.0)
+            self.assertIn(b'"fast":true', raw_sse)
+        finally:
+            pool.clear()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_epic_mcp_preload_cache_and_reset(self):
+        state = _MockEpicMcpState(meta_mode=True, sse_mode=False)
+        srv, epic_url = _start_mock_epic_mcp_server(state)
+        try:
+            client = agent.EpicMcpClient(epic_url)
+            ctx1 = client.get_preloaded_context(ttl=120.0)
+            self.assertIn("BlueprintTools", ctx1)
+            self.assertIn("blueprint-editing", ctx1)
+            req_after_first = len(state.requests)
+
+            # Cached within TTL -> 0 new HTTP requests
+            ctx2 = client.get_preloaded_context(ttl=120.0)
+            self.assertEqual(ctx2, ctx1)
+            self.assertEqual(len(state.requests), req_after_first)
+
+            # Reset clears preload cache
+            client.reset_session()
+            ctx3 = client.get_preloaded_context(ttl=120.0)
+            self.assertEqual(ctx3, ctx1)
+            self.assertGreater(len(state.requests), req_after_first)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_bridge_endpoint_cache_skips_repeat_health_checks(self):
+        health_calls = 0
+        tool_calls = 0
+        token = "cache-test-token"
+
+        class BridgeHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_GET(self):
+                nonlocal health_calls
+                if self.headers.get("Authorization") != f"Bearer {token}":
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/health":
+                    health_calls += 1
+                    raw = json.dumps({"ok": True, "protocol": 2, "revision": 6, "tools_count": 1, "pid": 42}).encode("utf-8")
+                elif self.path == "/tools":
+                    raw = json.dumps(
+                        {"tools": [{"name": "ue_get_output_log", "description": "Log", "parameters": {"type": "OBJECT", "properties": {}}}]}
+                    ).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                nonlocal tool_calls
+                length = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(length)
+                if self.path == "/call-tool":
+                    tool_calls += 1
+                    raw = json.dumps({"ok": True, "duration_ms": 2, "data": {"tail": "LogOK"}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        srv = _ThreadedHttpServer(("127.0.0.1", 0), BridgeHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                base_dir = root / "_agent"
+                proj_dir = root / "Proj"
+                base_dir.mkdir()
+                proj_dir.mkdir()
+                (proj_dir / "Test.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+                (base_dir / ".env").write_text(f"UE_BRIDGE_TOKEN={token}\n", encoding="utf-8")
+                (proj_dir / "_AIAgent").mkdir(parents=True, exist_ok=True)
+                (proj_dir / "_AIAgent" / "bridge_state.json").write_text(
+                    json.dumps({"port": srv.server_address[1], "project_root": str(proj_dir.resolve())}),
+                    encoding="utf-8",
+                )
+                agent.invalidate_bridge_cache()
+                probe = agent.probe_ue_bridge_status(proj_dir, base_dir)
+                self.assertEqual(probe["status"], "bridge_ready")
+                self.assertEqual(health_calls, 1)
+
+                # list_bridge_tools(probe=probe) and multiple call_bridge_tool calls must NOT trigger extra /health requests
+                tools = agent.list_bridge_tools(proj_dir, base_dir, probe=probe)
+                self.assertEqual(len(tools), 1)
+                self.assertEqual(health_calls, 1)
+
+                r1 = agent.call_bridge_tool(proj_dir, base_dir, "ue_get_output_log", {"max_lines": 10})
+                r2 = agent.call_bridge_tool(proj_dir, base_dir, "ue_get_output_log", {"max_lines": 20})
+                self.assertTrue(r1["ok"] and r2["ok"])
+                self.assertEqual(tool_calls, 2)
+                self.assertEqual(health_calls, 1)
+        finally:
+            agent.invalidate_bridge_cache()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ue_bridge_on_slate_post_tick_batching(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        res = subprocess.run(
+            [
+                "npx",
+                "--yes",
+                "tsx",
+                "-e",
+                "import { buildUeEditorBridgePy } from './src/utils/ueBridgeBundle.ts'; process.stdout.write(buildUeEditorBridgePy());",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tmp:
+            bridge_path = Path(tmp.name)
+            tmp.write(res.stdout)
+
+        fake_unreal = type(sys)("unreal")
+        fake_unreal.log = lambda *_a, **_kw: None
+        fake_unreal.log_warning = lambda *_a, **_kw: None
+        fake_unreal.log_error = lambda *_a, **_kw: None
+        orig_unreal = sys.modules.get("unreal")
+        sys.modules["unreal"] = fake_unreal
+        try:
+            spec = importlib.util.spec_from_file_location("ue_bridge_under_test", bridge_path)
+            assert spec and spec.loader
+            bridge = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bridge)
+
+            executed: list[str] = []
+
+            def make_fast(name: str):
+                def _fn(_proj_root, _args):
+                    executed.append(name)
+                    return {"tool": name, "ok": True}
+                return _fn
+
+            def make_heavy(name: str):
+                def _fn(_proj_root, _args):
+                    executed.append(name)
+                    return {"tool": name, "heavy": True}
+                return _fn
+
+            orig_reg = dict(bridge._TOOL_HANDLERS)
+            orig_proj = bridge._SERVER_STATE.get("project_root")
+            try:
+                bridge._SERVER_STATE["project_root"] = Path(".")
+                bridge._TOOL_HANDLERS["fast_tool"] = make_fast("fast_tool")
+                bridge._TOOL_HANDLERS["ue_capture_viewport"] = make_heavy("ue_capture_viewport")
+
+                # 1. Three lightweight call-tool tasks drain in a single Slate tick
+                ev1, ev2, ev3 = threading.Event(), threading.Event(), threading.Event()
+                t1 = {"kind": "call-tool", "name": "fast_tool", "arguments": {}, "done_event": ev1}
+                t2 = {"kind": "call-tool", "name": "fast_tool", "arguments": {}, "done_event": ev2}
+                t3 = {"kind": "call-tool", "name": "fast_tool", "arguments": {}, "done_event": ev3}
+                bridge._TASK_QUEUE.put(t1)
+                bridge._TASK_QUEUE.put(t2)
+                bridge._TASK_QUEUE.put(t3)
+
+                bridge.on_slate_post_tick(0.016)
+                self.assertTrue(ev1.is_set() and ev2.is_set() and ev3.is_set())
+                self.assertEqual(len(executed), 3)
+
+                # 2. Heavy tool stops the batch immediately so the following task waits for the next tick
+                executed.clear()
+                ev_a, ev_b, ev_c = threading.Event(), threading.Event(), threading.Event()
+                ta = {"kind": "call-tool", "name": "fast_tool", "arguments": {}, "done_event": ev_a}
+                tb = {"kind": "call-tool", "name": "ue_capture_viewport", "arguments": {}, "done_event": ev_b}
+                tc = {"kind": "call-tool", "name": "fast_tool", "arguments": {}, "done_event": ev_c}
+                bridge._TASK_QUEUE.put(ta)
+                bridge._TASK_QUEUE.put(tb)
+                bridge._TASK_QUEUE.put(tc)
+
+                bridge.on_slate_post_tick(0.016)
+                self.assertTrue(ev_a.is_set())
+                self.assertTrue(ev_b.is_set())
+                self.assertFalse(ev_c.is_set())
+                self.assertEqual(executed, ["fast_tool", "ue_capture_viewport"])
+
+                bridge.on_slate_post_tick(0.016)
+                self.assertTrue(ev_c.is_set())
+                self.assertEqual(executed, ["fast_tool", "ue_capture_viewport", "fast_tool"])
+            finally:
+                bridge._SERVER_STATE["project_root"] = orig_proj
+                bridge._TOOL_HANDLERS.clear()
+                bridge._TOOL_HANDLERS.update(orig_reg)
+        finally:
+            if orig_unreal is not None:
+                sys.modules["unreal"] = orig_unreal
+            else:
+                sys.modules.pop("unreal", None)
+            bridge_path.unlink(missing_ok=True)
+
+
+class OptimizationAndSecurityTests(unittest.TestCase):
+    def test_load_settings_cache_isolation_and_invalidation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = base / agent.CONFIG_FILE
+            agent.write_json(cfg, {"active_project": "ProjA", "projects": {"ProjA": str(base)}})
+
+            s1 = agent.load_settings(base)
+            self.assertEqual(s1["active_project"], "ProjA")
+            # Mutating returned nested dict must not poison cache
+            s1["projects"]["Mutated"] = "/bad/path"
+            s2 = agent.load_settings(base)
+            self.assertNotIn("Mutated", s2["projects"])
+
+            # Updating file on disk invalidates cache cleanly
+            agent.write_json(cfg, {"active_project": "ProjB", "projects": {"ProjB": str(base), "Extra": "12345"}})
+            s3 = agent.load_settings(base)
+            self.assertEqual(s3["active_project"], "ProjB")
+
+    def test_collect_safe_context_budget_cache_and_secret_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            (proj / "Docs").mkdir()
+            (proj / "Source").mkdir()
+            (proj / "Docs" / "Design.md").write_text("# Design\n" + ("A" * 400), encoding="utf-8")
+            (proj / "Source" / "Actor.cpp").write_text("// C++\n" + ("B" * 400), encoding="utf-8")
+            (proj / "Source" / "Secret.cpp").write_text('api_key = "FakeSecretValueForTesting123456"', encoding="utf-8")
+            (proj / "Source" / "Bin.cpp").write_bytes(b"abc\x00def")
+
+            snippets = agent.collect_safe_context(proj, max_total_chars=600)
+            joined = "\n".join(snippets)
+            self.assertIn("Docs/Design.md", joined)
+            self.assertIn("достигнут лимит общего контекста", joined)
+            self.assertNotIn("FakeSecretValueForTesting", joined)
+            self.assertNotIn("Bin.cpp", joined)
+
+            # Full budget includes both valid files and refreshes on edit
+            all_snips = agent.collect_safe_context(proj, max_total_chars=50_000)
+            self.assertEqual(len(all_snips), 2)
+            (proj / "Docs" / "Design.md").write_text("# Design v2\nUpdated!", encoding="utf-8")
+            refreshed = "\n".join(agent.collect_safe_context(proj, max_total_chars=50_000))
+            self.assertIn("Design v2", refreshed)
+
+    def test_collect_ue_log_tail_large_file_tail_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            logs_dir = proj / "Saved" / "Logs"
+            logs_dir.mkdir(parents=True)
+            (proj / "Demo.uproject").write_text('{"FileVersion": 3}', encoding="utf-8")
+            log_file = logs_dir / "Demo.log"
+            filler = "[2026.12.18-12.00.00:000][  1]LogTemp: Display: Normal tick line 0123456789abcdef\n"
+            with log_file.open("w", encoding="utf-8") as fh:
+                for _ in range(55_000):  # ~4.7 MB (> 4 MB tail scan threshold)
+                    fh.write(filler)
+                fh.write("[2026.12.18-12.05.00:000][999]LogPython: Error: Tail failure sentinel\n")
+                fh.write("[2026.12.18-12.05.01:000][999]LogTemp: Display: Final line sentinel\n")
+
+            t0 = time.perf_counter()
+            tail = agent.collect_ue_log_tail(proj, max_lines=20)
+            elapsed = time.perf_counter() - t0
+            self.assertIn("Tail failure sentinel", tail)
+            self.assertIn("Final line sentinel", tail)
+            self.assertLess(elapsed, 1.0)
+
+    def test_validate_public_http_url_ssrf_and_parallel_fetch(self):
+        for bad in (
+            "http://127.0.0.1:8000/mcp",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/admin",
+            "http://localhost/test",
+            "ftp://example.com/file.txt",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad}"):
+                agent.validate_public_http_url(bad)
+
+        fake_resolver = lambda host, port, type=None: [(2, 1, 6, "", ("93.184.216.34", port))]
+        self.assertEqual(
+            agent.validate_public_http_url("https://example.com/docs", resolver=fake_resolver),
+            "https://example.com/docs",
+        )
+
+        import io
+
+        class FakeResp:
+            def __init__(self, url: str, body: bytes):
+                self._url = url
+                self._buf = io.BytesIO(body)
+                self.headers = {"Content-Type": "text/html; charset=utf-8"}
+
+            def geturl(self):
+                return self._url
+
+            def read(self, limit=-1):
+                return self._buf.read(limit)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        class FakeOpener:
+            def open(self, req, timeout=12):
+                url = req.full_url
+                if "fail" in url:
+                    raise RuntimeError("boom")
+                time.sleep(0.05)
+                html = f"<html><title>T-{url[-1]}</title><body><p>Readable content paragraph for {url} with enough characters.</p></body></html>"
+                return FakeResp(url, html.encode("utf-8"))
+
+        pages, errors = agent.fetch_urls_context(
+            ["https://example.com/1", "https://example.com/fail", "https://example.com/2"],
+            opener=FakeOpener(),
+            resolver=fake_resolver,
+        )
+        self.assertEqual([p["title"] for p in pages], ["T-1", "T-2"])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("fail", errors[0]["url"])
+
+    def test_sandbox_paths_apply_changes_and_undo_last(self):
+        with self.assertRaises(ValueError):
+            agent.check_relative_path("../escape.txt")
+        with self.assertRaises(ValueError):
+            agent.check_relative_path("Source/CON.cpp")
+        with self.assertRaises(ValueError):
+            agent.check_relative_path("Content/Binary.uasset")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = root / "_agent"
+            proj = root / "Proj"
+            base_dir.mkdir()
+            (proj / "Docs").mkdir(parents=True)
+            (proj / "Demo.uproject").write_text('{"FileVersion": 3}', encoding="utf-8")
+            note = proj / "Docs" / "Guide.md"
+            note.write_text("v1\n", encoding="utf-8")
+
+            job = agent.apply_changes(
+                proj,
+                base_dir,
+                None,
+                [
+                    {"path": "Docs/Guide.md", "content": "v2\n"},
+                    {"path": "Docs/New.md", "content": "created\n"},
+                ],
+                False,
+            )
+            self.assertNotEqual(job, "без-изменений")
+            self.assertEqual(note.read_text(encoding="utf-8"), "v2\n")
+            self.assertTrue((proj / "Docs" / "New.md").is_file())
+
+            restored_job = agent.undo_last(proj)
+            self.assertEqual(restored_job, job)
+            self.assertEqual(note.read_text(encoding="utf-8"), "v1\n")
+            self.assertFalse((proj / "Docs" / "New.md").exists())
+
+    def test_keepalive_pool_parallel_threads_and_embedded_meta(self):
+        proto, rev = agent.get_embedded_bridge_meta()
+        self.assertGreaterEqual(proto, 2)
+        self.assertGreaterEqual(rev, 6)
+
+        class EchoHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_GET(self):
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = _ThreadedHttpServer(("127.0.0.1", 0), EchoHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        pool = agent._HttpKeepAlivePool(max_idle_per_host=2, max_buckets=4)
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/ok"
+            with agent.concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(pool.request, "GET", url, timeout=2.0) for _ in range(8)]
+                statuses = [f.result()[0] for f in futs]
+            self.assertEqual(statuses, [200] * 8)
+        finally:
+            pool.clear()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ue_bridge_actor_to_dict_token_cache_and_tail_log(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        res = subprocess.run(
+            [
+                "npx",
+                "--yes",
+                "tsx",
+                "-e",
+                "import { buildUeEditorBridgePy } from './src/utils/ueBridgeBundle.ts'; process.stdout.write(buildUeEditorBridgePy());",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tmp:
+            bridge_path = Path(tmp.name)
+            tmp.write(res.stdout)
+
+        class FakeActorComponent:
+            pass
+
+        class FakeVec:
+            def __init__(self, x, y, z):
+                self.x, self.y, self.z = x, y, z
+
+        class FakeRot:
+            def __init__(self, p, y, r):
+                self.pitch, self.yaw, self.roll = p, y, r
+
+        class FakeClass:
+            def __init__(self, name):
+                self._name = name
+
+            def get_name(self):
+                return self._name
+
+        class FakeComp:
+            def __init__(self, name):
+                self._cls = FakeClass(name)
+
+            def get_class(self):
+                return self._cls
+
+        class FakeActor:
+            def __init__(self):
+                self.lookup_classes = []
+
+            def get_actor_location(self):
+                return FakeVec(1.2345, 2.0, 3.0)
+
+            def get_actor_rotation(self):
+                return FakeRot(0.0, 90.0, 0.0)
+
+            def get_actor_scale3d(self):
+                return FakeVec(1.0, 1.0, 1.0)
+
+            def get_name(self):
+                return "Actor_0"
+
+            def get_actor_label(self):
+                return "TestActor"
+
+            def get_class(self):
+                return FakeClass("StaticMeshActor")
+
+            def get_components_by_class(self, cls):
+                self.lookup_classes.append(cls)
+                if cls is not FakeActorComponent:
+                    raise TypeError("Expected ActorComponent class, not object")
+                return [FakeComp("StaticMeshComponent")]
+
+        fake_unreal = type(sys)("unreal")
+        fake_unreal.ActorComponent = FakeActorComponent
+        fake_unreal.log = lambda *_a, **_kw: None
+        fake_unreal.log_warning = lambda *_a, **_kw: None
+        fake_unreal.log_error = lambda *_a, **_kw: None
+        orig_unreal = sys.modules.get("unreal")
+        sys.modules["unreal"] = fake_unreal
+        try:
+            spec = importlib.util.spec_from_file_location("ue_bridge_opt_test", bridge_path)
+            assert spec and spec.loader
+            bridge = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bridge)
+
+            actor = FakeActor()
+            info = bridge._actor_to_dict(actor)
+            self.assertEqual(actor.lookup_classes, [FakeActorComponent])
+            self.assertEqual(info["components"], ["StaticMeshComponent"])
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                proj = Path(tmpdir)
+                meta = proj / "_AIAgent"
+                logs_dir = proj / "Saved" / "Logs"
+                meta.mkdir()
+                logs_dir.mkdir(parents=True)
+                env_file = proj / ".env"
+                env_file.write_text("UE_BRIDGE_TOKEN=tok-1\n", encoding="utf-8")
+                (meta / "bridge_config.json").write_text(
+                    json.dumps({"agent_env": str(env_file), "ue_execute_python": False}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(bridge.load_bridge_token(proj), "tok-1")
+                env_file.write_text("UE_BRIDGE_TOKEN=tok-2-updated\n", encoding="utf-8")
+                self.assertEqual(bridge.load_bridge_token(proj), "tok-2-updated")
+
+                log_file = logs_dir / "BridgeProj.log"
+                filler = "[2026.12.18-12.00.00:000]LogTemp: Display: Normal tick line 0123456789abcdef\n"
+                with log_file.open("w", encoding="utf-8") as fh:
+                    for _ in range(58_000):
+                        fh.write(filler)
+                    fh.write("[2026.12.18-12.05.00:000]LogTemp: Error: Bridge tail error hit\n")
+                out = bridge._tool_ue_get_output_log(proj, {"errors_only": True, "max_lines": 10})
+                self.assertTrue(out.get("tail_scan_truncated"))
+                self.assertEqual(out["returned"], 1)
+                self.assertIn("Bridge tail error hit", out["lines"][0])
+        finally:
+            if orig_unreal is not None:
+                sys.modules["unreal"] = orig_unreal
+            else:
+                sys.modules.pop("unreal", None)
+            bridge_path.unlink(missing_ok=True)
+
+    def test_probe_epic_mcp_status_prefers_ipv4_for_localhost(self):
+        attempts: list[tuple[str, int, float]] = []
+        orig_create = agent.socket.create_connection
+
+        class DummySock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def fake_create(addr, timeout=None, **_kw):
+            attempts.append((addr[0], addr[1], float(timeout or 0.0)))
+            if addr[0] == "127.0.0.1":
+                return DummySock()
+            raise OSError("not expected first")
+
+        agent.socket.create_connection = fake_create
+        try:
+            res = agent.probe_epic_mcp_status("http://localhost:8000/mcp", enabled=True, timeout=0.7)
+            self.assertEqual(res["status"], "available")
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0][0], "127.0.0.1")
+            self.assertLessEqual(attempts[0][2], 0.35)
+        finally:
+            agent.socket.create_connection = orig_create
+
+    def test_keepalive_pool_idle_ttl_timeout_and_gemini_sse(self):
+        # 1. Idle TTL drops stale connections instead of reusing expired sockets
+        pool = agent._HttpKeepAlivePool(max_idle_per_host=2, max_buckets=4, max_idle_age=1.0)
+        opened = []
+
+        class FakeConn:
+            def __init__(self, idx):
+                self.idx = idx
+                self.sock = object()
+                self.timeout = 10.0
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+        pool._open_conn = lambda *_a, **_kw: FakeConn(len(opened)) or opened.append(len(opened))  # type: ignore[assignment]
+        created: list[FakeConn] = []
+
+        def make_conn(*_a, **_kw):
+            c = FakeConn(len(created))
+            created.append(c)
+            return c
+
+        pool._open_conn = make_conn  # type: ignore[method-assign]
+        bucket = pool._get_bucket(("https", "example.com", 443))
+        c0, r0 = pool._acquire_conn(bucket, "https", "example.com", 443, 15.0)
+        self.assertFalse(r0)
+        with bucket["lock"]:
+            bucket["conns"].append((c0, agent.time.monotonic() - 10.0))
+        c1, r1 = pool._acquire_conn(bucket, "https", "example.com", 443, 15.0)
+        self.assertFalse(r1)
+        self.assertIsNot(c1, c0)
+        self.assertTrue(c0.closed)
+
+        # 2. TimeoutError on reused connection is NOT retried blindly
+        calls = {"count": 0}
+
+        class TimeoutConn:
+            sock = object()
+            timeout = 10.0
+
+            def request(self, *_a, **_kw):
+                calls["count"] += 1
+                raise TimeoutError("timed out")
+
+            def close(self):
+                pass
+
+        t_pool = agent._HttpKeepAlivePool(max_idle_per_host=2, max_buckets=4, max_idle_age=45.0)
+        t_bucket = t_pool._get_bucket(("http", "127.0.0.1", 8123))
+        with t_bucket["lock"]:
+            t_bucket["conns"].append((TimeoutConn(), agent.time.monotonic()))
+        with self.assertRaises(TimeoutError):
+            t_pool.request("POST", "http://127.0.0.1:8123/test", body=b"{}", timeout=2.0)
+        self.assertEqual(calls["count"], 1)
+
+        # 3. SSE streaming aggregates non-thought text and invokes progress callback
+        sse_events = [
+            {"candidates": [{"content": {"parts": [{"text": "thinking step", "thought": True}]}}]},
+            {"candidates": [{"content": {"parts": [{"text": '{"reply":"Привет,'}]}}]},
+            {"candidates": [{"content": {"parts": [{"text": ' мир!"}'}]}}]},
+        ]
+
+        class SseHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_POST(self):
+                payload = "".join(f"data: {json.dumps(ev)}\n\n" for ev in sse_events).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = _ThreadedHttpServer(("127.0.0.1", 0), SseHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        s_pool = agent._HttpKeepAlivePool(max_idle_per_host=2, max_buckets=4)
+        progress_stages: list[tuple[str, int, int]] = []
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/stream"
+            st, _hdrs, raw = s_pool.request(
+                "POST",
+                url,
+                body=b"{}",
+                stream_gemini_sse=True,
+                on_stream_progress=lambda stg, tc, oc: progress_stages.append((stg, tc, oc)),
+            )
+            self.assertEqual(st, 200)
+            parsed = json.loads(raw.decode("utf-8"))
+            self.assertEqual(parsed["candidates"][0]["content"]["parts"][0]["text"], '{"reply":"Привет, мир!"}')
+            self.assertTrue(any(s[0] == "thinking" and s[1] > 0 for s in progress_stages))
+            self.assertTrue(any(s[0] == "done" and s[2] > 0 for s in progress_stages))
+        finally:
+            s_pool.clear()
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

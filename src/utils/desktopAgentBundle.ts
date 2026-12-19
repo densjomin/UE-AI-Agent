@@ -1,15 +1,17 @@
 import JSZip from 'jszip';
+import { APP_VERSION } from './appVersion';
 import { buildInitUnrealPy, buildUeEditorBridgePy } from './ueBridgeBundle';
 
-export const APP_VERSION = '1.1.2';
+export { APP_VERSION };
 
-function encodeUtf8Base64(text: string): string {
+export function encodeUtf8Base64(text: string): string {
   const bytes = new TextEncoder().encode(text);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) {
-    bin += String.fromCharCode(bytes[i]);
+  const CHUNK_SIZE = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK_SIZE)));
   }
-  return btoa(bin);
+  return btoa(parts.join(''));
 }
 
 export interface DesktopAgentConfig {
@@ -62,20 +64,21 @@ export function buildAgentEnvExample(): string {
   ].join('\r\n');
 }
 
-export function buildAgentSettingsJson(config: DesktopAgentConfig): string {
-  const name = config.projectName.trim() || 'ActiveProject';
-  const cleanProject = config.projectPath.trim();
-  const cleanEngine = config.enginePath.trim();
+export function buildAgentSettingsJson(config: Partial<DesktopAgentConfig> = {}): string {
+  const rawName = (config.projectName || '').trim();
+  const cleanProject = (config.projectPath || '').trim();
+  const cleanEngine = (config.enginePath || '').trim();
+  const hasInitialProject = Boolean(rawName || cleanProject);
+  const activeProject = hasInitialProject ? rawName || 'ActiveProject' : '';
+  const projects = hasInitialProject ? { [activeProject]: cleanProject } : {};
 
   return (
     JSON.stringify(
       {
         schema: 1,
         version: APP_VERSION,
-        active_project: name,
-        projects: {
-          [name]: cleanProject,
-        },
+        active_project: activeProject,
+        projects,
         engine: cleanEngine || null,
         model: config.model || 'gemini-4-hydrogen',
         thinking_enabled: true,
@@ -84,6 +87,11 @@ export function buildAgentSettingsJson(config: DesktopAgentConfig): string {
         auto_run_scripts: false,
         ue_execute_python: false,
         keep_ue_open_after_script: false,
+        mcp_policy: 'confirm_writes',
+        mcp_max_steps: 15,
+        mcp_channel_bridge: true,
+        epic_mcp_enabled: true,
+        epic_mcp_url: 'http://127.0.0.1:8000/mcp',
       },
       null,
       2
@@ -94,9 +102,13 @@ export function buildAgentSettingsJson(config: DesktopAgentConfig): string {
 export function buildStandaloneAgentPy(): string {
   return `"""Самостоятельный десктоп-агент для проектов и Unreal Engine 5.8 через Gemini API (Python 3.10+)."""
 import base64
+import concurrent.futures
 import contextlib
+import copy
 import difflib
+import functools
 import hashlib
+import http.client
 from html import unescape
 from html.parser import HTMLParser
 import io
@@ -360,23 +372,49 @@ def ensure_ue_bridge_token(base_dir: Path) -> str:
     return token
 
 
+_SETTINGS_CACHE_LOCK = threading.Lock()
+_SETTINGS_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+
+
 def load_settings(base_dir: Path) -> dict:
+    defaults = {
+        "schema": 1,
+        "active_project": "",
+        "projects": {},
+        "engine": None,
+        "model": "gemini-4-hydrogen",
+        "thinking_enabled": True,
+        "thinking_effort": "MEDIUM",
+        "url_read_enabled": True,
+        "auto_run_scripts": False,
+        "ue_execute_python": False,
+        "keep_ue_open_after_script": False,
+        "mcp_policy": "confirm_writes",
+        "mcp_max_steps": 15,
+        "mcp_channel_bridge": True,
+        "epic_mcp_enabled": True,
+        "epic_mcp_url": EPIC_MCP_DEFAULT_URL,
+        "epic_mcp_notice_shown": False,
+    }
     cfg = base_dir / CONFIG_FILE
-    if not cfg.is_file():
-        return {
-            "schema": 1,
-            "active_project": "",
-            "projects": {},
-            "engine": None,
-            "model": "gemini-4-hydrogen",
-            "thinking_enabled": True,
-            "thinking_effort": "MEDIUM",
-            "url_read_enabled": True,
-            "auto_run_scripts": False,
-            "ue_execute_python": False,
-            "keep_ue_open_after_script": False,
-        }
-    return read_json(cfg)
+    try:
+        st = cfg.stat()
+    except OSError:
+        return copy.deepcopy(defaults)
+    sig = (st.st_mtime_ns, st.st_size)
+    key = str(cfg)
+    with _SETTINGS_CACHE_LOCK:
+        cached = _SETTINGS_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
+    loaded = read_json(cfg)
+    if not isinstance(loaded, dict):
+        return copy.deepcopy(defaults)
+    for k, v in defaults.items():
+        loaded.setdefault(k, copy.deepcopy(v) if isinstance(v, (dict, list)) else v)
+    with _SETTINGS_CACHE_LOCK:
+        _SETTINGS_CACHE[key] = (sig, copy.deepcopy(loaded))
+    return loaded
 
 
 def active_project_root(settings: dict) -> Path:
@@ -390,11 +428,23 @@ def active_project_root(settings: dict) -> Path:
     return root
 
 
-def collect_safe_context(root: Path) -> list[str]:
-    snippets = []
-    candidates = [*sorted(root.glob("*.uproject")), root / "AGENTS.md"]
-    for folder in ("Docs", "Source", "Config", "Scripts"):
-        base = root / folder
+def _iter_safe_project_files(root: Path, folder_filter: str = "") -> list[Path]:
+    root_resolved = root.resolve()
+    clean_filter = (folder_filter or "").replace("\\\\", "/").strip().strip("/")
+    if clean_filter:
+        if clean_filter.lower() == ".git" or ".." in clean_filter.split("/"):
+            raise ValueError("Недопустимая папка для поиска файлов.")
+        top_part = clean_filter.split("/")[0]
+        if top_part not in ALLOWED:
+            raise ValueError(f"Разрешённые папки проекта: {', '.join(sorted(ALLOWED.keys()))}")
+        folders = (top_part,)
+        candidates: list[Path] = []
+    else:
+        folders = ("Docs", "Source", "Scripts", "Config")
+        candidates = [*sorted(root_resolved.glob("*.uproject")), root_resolved / "AGENTS.md"]
+
+    for folder in folders:
+        base = root_resolved / folder
         if base.is_dir() and not is_reparse_or_link(base):
             for cur, dirs, files in os.walk(base):
                 cur_path = Path(cur)
@@ -402,26 +452,121 @@ def collect_safe_context(root: Path) -> list[str]:
                 for fname in sorted(files):
                     fp = cur_path / fname
                     if fp.suffix.lower() in ALLOWED[folder]:
+                        if clean_filter:
+                            rel_str = fp.relative_to(root_resolved).as_posix()
+                            if not (rel_str == clean_filter or rel_str.startswith(clean_filter + "/")):
+                                continue
                         candidates.append(fp)
+    return candidates
+
+
+def list_project_context_paths(root: Path, folder: str = "") -> list[str]:
+    root_resolved = root.resolve()
+    rels: list[str] = []
+    for fp in _iter_safe_project_files(root_resolved, folder):
+        if fp.name.startswith((".", "_")) or is_reparse_or_link(fp) or not fp.is_file():
+            continue
+        rels.append(fp.relative_to(root_resolved).as_posix())
+    return rels
+
+
+def read_project_file_safe(root: Path, raw_rel: str, start_line: int = 1, max_lines: int = 250) -> dict:
+    root_resolved = root.resolve()
+    clean = str(raw_rel or "").replace("\\\\", "/").strip()
+    if not clean or clean.startswith("/") or re.match(r"^[a-zA-Z]:", clean) or ".." in clean.split("/"):
+        raise ValueError(f"Недопустимый путь файла: {raw_rel!r}")
+    low = clean.lower()
+    if low == ".git" or low.startswith(".git/") or "/.git/" in low or low in SECRET_ATTACHMENT_NAMES or low.startswith(".env"):
+        raise ValueError(f"Доступ к файлу заблокирован: {raw_rel}")
+
+    if clean == "AGENTS.md" or (("/" not in clean) and clean.lower().endswith(".uproject")):
+        rel = Path(clean)
+        target = safe_target(root_resolved, rel)
+    else:
+        rel = check_relative_path(clean)
+        target = safe_target(root_resolved, rel)
+
+    if not target.is_file():
+        raise FileNotFoundError(f"Файл не найден: {clean}")
+    if target.stat().st_size > MAX_CONTEXT_FILE:
+        raise ValueError(f"Файл слишком большой (>{MAX_CONTEXT_FILE // 1024} КБ): {clean}")
+    raw = target.read_bytes()
+    if b"\\0" in raw or SENSITIVE_RE.search(raw):
+        raise ValueError(f"Файл содержит бинарные данные или секреты и заблокирован: {clean}")
+    text = raw.decode("utf-8-sig", errors="replace")
+    lines = text.splitlines()
+    s_line = max(1, int(start_line or 1))
+    m_lines = max(10, min(int(max_lines or 250), 500))
+    chunk = lines[s_line - 1 : s_line - 1 + m_lines]
+    numbered = "\\n".join(f"{s_line + idx}: {ln}" for idx, ln in enumerate(chunk))
+    return {
+        "path": rel.as_posix(),
+        "total_lines": len(lines),
+        "start_line": s_line,
+        "end_line": s_line + len(chunk) - 1 if chunk else s_line - 1,
+        "truncated": (s_line - 1 + len(chunk)) < len(lines),
+        "content": numbered[:28000],
+    }
+
+
+MAX_TOTAL_CONTEXT_CHARS = 260_000
+_CONTEXT_FILE_CACHE_LOCK = threading.Lock()
+_CONTEXT_FILE_CACHE: dict[str, tuple[tuple[int, int], str | None]] = {}
+
+
+def collect_safe_context(root: Path, max_total_chars: int = MAX_TOTAL_CONTEXT_CHARS) -> list[str]:
+    snippets: list[str] = []
+    total_chars = 0
+    root_resolved = root.resolve()
+    candidates = _iter_safe_project_files(root_resolved)
     for fp in candidates:
         if fp.name.startswith((".", "_")) or is_reparse_or_link(fp) or not fp.is_file():
             continue
-        if fp.stat().st_size > MAX_CONTEXT_FILE:
-            continue
-        raw = fp.read_bytes()
-        if b"\\0" in raw or SENSITIVE_RE.search(raw):
-            continue
         try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeError:
+            st = fp.stat()
+        except OSError:
             continue
-        rel = fp.relative_to(root).as_posix()
-        snippets.append(f"=== FILE: {rel} ===\\n{text[:24000]}")
+        if st.st_size > MAX_CONTEXT_FILE:
+            continue
+        sig = (st.st_mtime_ns, st.st_size)
+        cache_key = str(fp)
+        cached_hit = False
+        snippet: str | None = None
+        with _CONTEXT_FILE_CACHE_LOCK:
+            entry = _CONTEXT_FILE_CACHE.get(cache_key)
+            if entry is not None and entry[0] == sig:
+                snippet = entry[1]
+                cached_hit = True
+        if not cached_hit:
+            try:
+                raw = fp.read_bytes()
+            except OSError:
+                continue
+            if b"\\0" in raw or SENSITIVE_RE.search(raw):
+                snippet = None
+            else:
+                try:
+                    text = raw.decode("utf-8-sig")
+                    rel = fp.relative_to(root_resolved).as_posix()
+                    snippet = f"=== FILE: {rel} ===\\n{text[:24000]}"
+                except UnicodeError:
+                    snippet = None
+            with _CONTEXT_FILE_CACHE_LOCK:
+                if len(_CONTEXT_FILE_CACHE) > 2048:
+                    _CONTEXT_FILE_CACHE.clear()
+                _CONTEXT_FILE_CACHE[cache_key] = (sig, snippet)
+        if snippet is None:
+            continue
+        if total_chars > 0 and (total_chars + len(snippet)) > max_total_chars:
+            snippets.append(f"=== ПРИМЕЧАНИЕ: достигнут лимит общего контекста ({max_total_chars} символов) ===")
+            break
+        snippets.append(snippet)
+        total_chars += len(snippet)
     return snippets
 
 
 CHAT_HISTORY_FILE = "chat_history.json"
-CHAT_CONTEXT_TURNS = 12
+CHAT_CONTEXT_TURNS = 8
 CHAT_MAX_SAVED = 60
 
 
@@ -967,6 +1112,11 @@ def resolve_thinking_config(model: str, enabled: bool, effort: str) -> dict | No
     return {"thinkingLevel": eff}
 
 
+def resolve_mcp_thinking_config(model: str, enabled: bool) -> dict | None:
+    """На шагах цикла MCP всегда используется быстрый уровень LOW (или MINIMAL при выкл. для flash-lite)."""
+    return resolve_thinking_config(model, enabled, "LOW")
+
+
 def extract_urls_from_text(text: str) -> list[str]:
     urls: list[str] = []
     seen: set[str] = set()
@@ -1193,14 +1343,315 @@ def fetch_url_page(raw_url: str, opener=None, resolver=None) -> dict:
 
 
 def fetch_urls_context(urls: list[str], opener=None, resolver=None) -> tuple[list[dict], list[dict]]:
-    pages: list[dict] = []
-    errors: list[dict] = []
-    for u in urls[:URL_READ_MAX_COUNT]:
+    targets = list(urls[:URL_READ_MAX_COUNT])
+    if not targets:
+        return [], []
+    if len(targets) == 1:
         try:
-            pages.append(fetch_url_page(u, opener=opener, resolver=resolver))
+            return [fetch_url_page(targets[0], opener=opener, resolver=resolver)], []
         except Exception as exc:
-            errors.append({"url": u, "reason": str(exc)})
+            return [], [{"url": targets[0], "reason": str(exc)}]
+
+    results: list[tuple[bool, dict]] = [None] * len(targets)  # type: ignore[list-item]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        future_map = {
+            pool.submit(fetch_url_page, u, opener=opener, resolver=resolver): (idx, u)
+            for idx, u in enumerate(targets)
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            idx, u = future_map[fut]
+            try:
+                results[idx] = (True, fut.result())
+            except Exception as exc:
+                results[idx] = (False, {"url": u, "reason": str(exc)})
+
+    pages = [payload for ok, payload in results if ok]
+    errors = [payload for ok, payload in results if not ok]
     return pages, errors
+
+
+def _read_sse_response_until_target(resp: http.client.HTTPResponse, req_id: int | str | None = None) -> tuple[bytes, bool]:
+    chunks: list[bytes] = []
+    data_lines: list[str] = []
+    matched_target = False
+
+    def _flush_check() -> bool:
+        if not data_lines:
+            return False
+        joined = "\\n".join(data_lines).strip()
+        data_lines.clear()
+        if not joined or joined == "[DONE]":
+            return False
+        try:
+            obj = json.loads(joined)
+        except Exception:
+            return False
+        if not isinstance(obj, dict):
+            return False
+        if "result" in obj or "error" in obj:
+            if req_id is None or obj.get("id") == req_id:
+                return True
+        return False
+
+    while True:
+        line = resp.readline()
+        if not line:
+            _flush_check()
+            break
+        chunks.append(line)
+        clean = line.rstrip(b"\\r\\n").decode("utf-8-sig", errors="replace")
+        if clean == "":
+            if _flush_check():
+                matched_target = True
+                break
+        elif clean.startswith(":"):
+            continue
+        elif clean.startswith("data:"):
+            data_lines.append(clean[5:].lstrip(" "))
+
+    early_closed = False
+    if matched_target and not resp.isclosed():
+        if getattr(resp, "chunked", False) or resp.length is None or resp.length > 0:
+            early_closed = True
+    return b"".join(chunks), early_closed
+
+
+def _read_gemini_sse_response(resp: http.client.HTTPResponse, on_progress=None) -> bytes:
+    data_lines: list[str] = []
+    text_chunks: list[str] = []
+    thought_chars = 0
+    out_chars = 0
+    last_notify = 0.0
+    last_error: dict | None = None
+
+    def _emit(stage: str, force: bool = False) -> None:
+        nonlocal last_notify
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if not force and (now - last_notify) < 0.45:
+            return
+        last_notify = now
+        with contextlib.suppress(Exception):
+            on_progress(stage, thought_chars, out_chars)
+
+    def _flush_event() -> None:
+        nonlocal thought_chars, out_chars, last_error
+        if not data_lines:
+            return
+        joined = "\\n".join(data_lines).strip()
+        data_lines.clear()
+        if not joined or joined == "[DONE]":
+            return
+        try:
+            obj = json.loads(joined)
+        except Exception:
+            return
+        if not isinstance(obj, dict):
+            return
+        if isinstance(obj.get("error"), dict):
+            last_error = obj["error"]
+            return
+        for cand in obj.get("candidates") or []:
+            parts = cand.get("content", {}).get("parts", [])
+            for p in parts:
+                txt = p.get("text") or ""
+                if not txt:
+                    continue
+                if p.get("thought"):
+                    thought_chars += len(txt)
+                    _emit("thinking")
+                else:
+                    text_chunks.append(txt)
+                    out_chars += len(txt)
+                    _emit("text")
+
+    while True:
+        line = resp.readline()
+        if not line:
+            _flush_event()
+            break
+        clean = line.rstrip(b"\\r\\n").decode("utf-8-sig", errors="replace")
+        if clean == "":
+            _flush_event()
+        elif clean.startswith(":"):
+            continue
+        elif clean.startswith("data:"):
+            data_lines.append(clean[5:].lstrip(" "))
+
+    if last_error is not None and not text_chunks:
+        code = last_error.get("code", 500)
+        msg = last_error.get("message") or json.dumps(last_error, ensure_ascii=False)
+        raise RuntimeError(f"Ошибка Gemini API ({code}): {msg}")
+
+    _emit("done", force=True)
+    synthesized = {"candidates": [{"content": {"parts": [{"text": "".join(text_chunks)}]}}]}
+    return json.dumps(synthesized, ensure_ascii=False).encode("utf-8")
+
+
+class _HttpKeepAlivePool:
+    """Потокобезопасный пул постоянных HTTP/HTTPS-соединений на стандартном http.client."""
+
+    def __init__(self, max_idle_per_host: int = 4, max_buckets: int = 32, max_idle_age: float = 45.0) -> None:
+        self._pool_lock = threading.Lock()
+        self._buckets: dict[tuple[str, str, int], dict] = {}
+        self._max_idle_per_host = max(1, int(max_idle_per_host))
+        self._max_buckets = max(4, int(max_buckets))
+        self._max_idle_age = max(1.0, float(max_idle_age))
+
+    def _get_bucket(self, key: tuple[str, str, int]) -> dict:
+        with self._pool_lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                if len(self._buckets) >= self._max_buckets:
+                    evict_key = next(iter(self._buckets))
+                    evicted = self._buckets.pop(evict_key)
+                    for item in evicted["conns"]:
+                        conn = item[0] if isinstance(item, tuple) else item
+                        with contextlib.suppress(Exception):
+                            conn.close()
+                bucket = {"lock": threading.Lock(), "conns": []}
+                self._buckets[key] = bucket
+            return bucket
+
+    def invalidate(self, url: str) -> None:
+        parsed = urllib.parse.urlsplit((url or "").strip())
+        scheme = (parsed.scheme or "http").lower()
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
+        if not host:
+            return
+        bucket = self._get_bucket((scheme, host, int(port)))
+        with bucket["lock"]:
+            items = list(bucket["conns"])
+            bucket["conns"].clear()
+        for item in items:
+            conn = item[0] if isinstance(item, tuple) else item
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def clear(self) -> None:
+        with self._pool_lock:
+            buckets = list(self._buckets.values())
+            self._buckets.clear()
+        for bucket in buckets:
+            with bucket["lock"]:
+                items = list(bucket["conns"])
+                bucket["conns"].clear()
+            for item in items:
+                conn = item[0] if isinstance(item, tuple) else item
+                with contextlib.suppress(Exception):
+                    conn.close()
+
+    def _open_conn(self, scheme: str, host: str, port: int, timeout: float):
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _acquire_conn(self, bucket: dict, scheme: str, host: str, port: int, req_timeout: float):
+        now = time.monotonic()
+        stale: list = []
+        conn = None
+        was_reused = False
+        with bucket["lock"]:
+            while bucket["conns"]:
+                item = bucket["conns"].pop()
+                cand, last_used = item if isinstance(item, tuple) else (item, now)
+                if (now - last_used) > self._max_idle_age or getattr(cand, "sock", None) is None:
+                    stale.append(cand)
+                    continue
+                conn = cand
+                was_reused = True
+                break
+        for old_conn in stale:
+            with contextlib.suppress(Exception):
+                old_conn.close()
+        if conn is None:
+            conn = self._open_conn(scheme, host, int(port), req_timeout)
+        else:
+            conn.timeout = req_timeout
+            if getattr(conn, "sock", None) is not None:
+                with contextlib.suppress(Exception):
+                    conn.sock.settimeout(req_timeout)
+        return conn, was_reused
+
+    def _release_conn(self, bucket: dict, conn) -> None:
+        drop = False
+        now = time.monotonic()
+        with bucket["lock"]:
+            if len(bucket["conns"]) < self._max_idle_per_host:
+                bucket["conns"].append((conn, now))
+            else:
+                drop = True
+        if drop:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+        stream_sse: bool = False,
+        sse_req_id: int | str | None = None,
+        stream_gemini_sse: bool = False,
+        on_stream_progress=None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        parsed = urllib.parse.urlsplit((url or "").strip())
+        scheme = (parsed.scheme or "http").lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Неподдерживаемая схема URL: {url}")
+        host = parsed.hostname or ""
+        if not host:
+            raise ValueError(f"Отсутствует хост в URL: {url}")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        req_headers = {"Connection": "keep-alive"}
+        if headers:
+            req_headers.update(headers)
+        if body is not None and not any(k.lower() == "content-length" for k in req_headers):
+            req_headers["Content-Length"] = str(len(body))
+
+        bucket = self._get_bucket((scheme, host.lower(), int(port)))
+        req_timeout = max(0.2, float(timeout or 30.0))
+
+        for attempt in range(2):
+            conn, was_reused = self._acquire_conn(bucket, scheme, host, int(port), req_timeout)
+            try:
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                resp_headers = {str(k).lower(): str(v) for k, v in resp.getheaders()}
+                ctype = resp_headers.get("content-type", "")
+                if stream_sse and resp.status < 400 and "text/event-stream" in ctype.lower():
+                    raw_bytes, early_closed = _read_sse_response_until_target(resp, sse_req_id)
+                elif stream_gemini_sse and resp.status < 400 and "text/event-stream" in ctype.lower():
+                    raw_bytes = _read_gemini_sse_response(resp, on_progress=on_stream_progress)
+                    early_closed = False
+                else:
+                    raw_bytes = resp.read()
+                    early_closed = False
+
+                if early_closed or getattr(resp, "will_close", False):
+                    with contextlib.suppress(Exception):
+                        conn.close()
+                else:
+                    self._release_conn(bucket, conn)
+                return int(resp.status), resp_headers, raw_bytes
+            except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                with contextlib.suppress(Exception):
+                    conn.close()
+                if was_reused and attempt == 0 and not isinstance(exc, TimeoutError):
+                    continue
+                raise
+        raise RuntimeError("Не удалось выполнить HTTP-запрос.")
+
+
+_HTTP_KEEPALIVE_POOL = _HttpKeepAlivePool()
 
 
 def parse_json_reply(raw_text: str) -> dict:
@@ -1244,8 +1695,10 @@ def request_gemini_chat(
     thinking_effort: str = "MEDIUM",
     url_pages: list[dict] | None = None,
     url_errors: list[dict] | None = None,
+    on_progress=None,
 ) -> dict:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    stream_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={api_key}"
     if mode == "plan":
         mode_rules = (
             "СЕЙЧАС АКТИВЕН РЕЖИМ PLAN (обсуждение, анализ, рассуждения и планирование БЕЗ написания кода). "
@@ -1280,19 +1733,23 @@ def request_gemini_chat(
     )
 
     contents: list[dict] = []
-    for item in history[-CHAT_CONTEXT_TURNS:]:
+    recent_hist = history[-CHAT_CONTEXT_TURNS:]
+    older_cutoff = max(0, len(recent_hist) - 2)
+    for idx, item in enumerate(recent_hist):
         role = item.get("role")
         if role not in ("user", "model"):
             continue
         txt = (item.get("text") or "").strip()
         if not txt:
             continue
+        if idx < older_cutoff and len(txt) > 3000:
+            txt = txt[:3000] + "\\n[... предыдущий ответ сокращён для скорости ...]"
         item_mode = (item.get("mode") or "code").upper()
         if role == "user":
             att_note = f"\\n[Вложения: {', '.join(item.get('attachments', []))}]" if item.get("attachments") else ""
             contents.append({"role": "user", "parts": [{"text": f"[Режим: {item_mode}] {txt}{att_note}"}]})
         else:
-            extra = f"\\n(Предложены файлы: {', '.join(item.get('paths', []))})" if item.get("paths") else ""
+            extra = f"\\n(Предложены файлы: {', '.join(item.get('paths', []))})" if item.get('paths') else ""
             contents.append({"role": "model", "parts": [{"text": txt + extra}]})
 
     user_text = (
@@ -1362,25 +1819,48 @@ def request_gemini_chat(
         "generationConfig": gen_cfg,
     }
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    req_timeout = 180 if (thinking_enabled and (thinking_effort or "").upper() in ("HIGH", "XHIGH")) else 120
-    try:
-        with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        if exc.code == 429:
+    payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    req_timeout = 240 if (thinking_enabled and (thinking_effort or "").upper() in ("HIGH", "XHIGH")) else 180
+    has_proxy = any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"))
+    if not has_proxy:
+        status_code, _hdrs, raw_resp = _HTTP_KEEPALIVE_POOL.request(
+            "POST",
+            stream_url,
+            body=payload_bytes,
+            headers={"Content-Type": "application/json"},
+            timeout=req_timeout,
+            stream_gemini_sse=True,
+            on_stream_progress=on_progress,
+        )
+        resp_text = raw_resp.decode("utf-8", errors="replace")
+        if status_code == 429:
             raise RuntimeError(
                 "Превышен лимит запросов или квота Gemini API (429 RESOURCE_EXHAUSTED).\\n"
                 "Подождите 1–2 минуты или проверьте лимиты ключа на https://ai.dev/rate-limit\\n\\n"
-                f"Ответ сервера:\\n{err_body[:600]}"
-            ) from exc
-        raise RuntimeError(f"Ошибка Gemini API ({exc.code}): {err_body}") from exc
+                f"Ответ сервера:\\n{resp_text[:600]}"
+            )
+        if status_code >= 400:
+            raise RuntimeError(f"Ошибка Gemini API ({status_code}): {resp_text}")
+        body = json.loads(resp_text)
+    else:
+        req = urllib.request.Request(
+            url,
+            data=payload_bytes,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 429:
+                raise RuntimeError(
+                    "Превышен лимит запросов или квота Gemini API (429 RESOURCE_EXHAUSTED).\\n"
+                    "Подождите 1–2 минуты или проверьте лимиты ключа на https://ai.dev/rate-limit\\n\\n"
+                    f"Ответ сервера:\\n{err_body[:600]}"
+                ) from exc
+            raise RuntimeError(f"Ошибка Gemini API ({exc.code}): {err_body}") from exc
 
     candidates = body.get("candidates") or []
     if not candidates:
@@ -1391,6 +1871,1654 @@ def request_gemini_chat(
     parsed = parse_json_reply(text)
     parsed["sources"] = [{"title": p["title"], "url": p["url"]} for p in (url_pages or [])]
     return parsed
+
+
+MCP_DEFAULT_MAX_STEPS = 15
+EPIC_MCP_DEFAULT_URL = "http://127.0.0.1:8000/mcp"
+EPIC_MCP_PROTOCOL_VERSION = "2025-11-25"
+EPIC_MCP_READ_VERBS = (
+    "get",
+    "list",
+    "find",
+    "search",
+    "inspect",
+    "read",
+    "describe",
+    "query",
+    "check",
+    "snapshot",
+)
+EPIC_MCP_READ_PREFIXES = tuple(f"{v}_" for v in EPIC_MCP_READ_VERBS)
+MCP_POLICY_OPTIONS = [
+    ("confirm_writes", "Подтверждать правки"),
+    ("auto_scene", "Авто в сцене (Ctrl+Z)"),
+]
+MCP_POLICY_LABEL_TO_CODE = {label: code for code, label in MCP_POLICY_OPTIONS}
+MCP_POLICY_CODE_TO_LABEL = {code: label for code, label in MCP_POLICY_OPTIONS}
+
+MCP_READ_ONLY_TOOLS = {
+    "project_list_files",
+    "project_read_file",
+    "ue_get_level_actors",
+    "ue_get_selected_actors",
+    "ue_find_assets",
+    "ue_get_asset_details",
+    "ue_capture_viewport",
+    "ue_get_output_log",
+    "ue_anim_inspect_sequence",
+    "epic_mcp_list_toolsets",
+    "epic_mcp_describe_toolset",
+    "epic_mcp_read_skill",
+}
+
+MCP_WRITE_TOOLS = {
+    "ue_spawn_actor",
+    "ue_modify_actors",
+    "ue_delete_actors",
+    "ue_spline_create_or_update",
+    "ue_geometry_create_mesh",
+    "ue_pcg_run",
+    "ue_sequencer_manage",
+    "project_enable_geometry_plugin",
+}
+
+LOCAL_MCP_TOOL_DECLARATIONS = [
+    {
+        "name": "project_list_files",
+        "description": "Показать список безопасных текстовых файлов проекта (*.uproject, AGENTS.md, Docs/, Source/, Config/, Scripts/).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "folder": {"type": "STRING", "description": "Опциональная папка фильтра: Docs, Source, Config или Scripts."},
+            },
+        },
+    },
+    {
+        "name": "project_read_file",
+        "description": "Прочитать содержимое текстового или кодового файла проекта с нумерацией строк.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "path": {"type": "STRING", "description": "Относительный путь файла, например Source/MyGame/MyActor.h или *.uproject."},
+                "start_line": {"type": "INTEGER", "description": "Начальная строка (по умолчанию 1)."},
+                "max_lines": {"type": "INTEGER", "description": "Количество строк (по умолчанию 250, до 500)."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "project_propose_patch",
+        "description": "Предложить изменения файлов кода/документов/скриптов (Docs/, Source/, Config/, Scripts/) пользователю для просмотра diff и применения кнопкой «Применить». НЕ перезаписывает диск напрямую.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "summary": {"type": "STRING", "description": "Краткое описание сути предлагаемых правок на русском."},
+                "buildRecommended": {"type": "BOOLEAN", "description": "Нужна ли сборка UE 5.8 C++ после применения правок."},
+                "changes": {
+                    "type": "ARRAY",
+                    "description": "Список файлов и их полное итоговое содержимое UTF-8.",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "path": {"type": "STRING", "description": "Относительный путь строго в Docs/, Source/, Config/ или Scripts/."},
+                            "content": {"type": "STRING", "description": "Полный итоговый текст файла."},
+                        },
+                        "required": ["path", "content"],
+                    },
+                },
+            },
+            "required": ["summary", "changes"],
+        },
+    },
+    {
+        "name": "project_enable_geometry_plugin",
+        "description": "Проверить, включён ли плагин GeometryScripting в *.uproject активного проекта, и при подтверждении пользователя включить его с резервной копией.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+]
+
+EPIC_MCP_TOOL_DECLARATIONS = [
+    {
+        "name": "epic_mcp_list_toolsets",
+        "description": "Показать список доступных toolset'ов и категорий инструментов официального Epic Unreal MCP (:8000).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "filter": {
+                    "type": "STRING",
+                    "description": "Необязательный фильтр по названию toolset'а или ключевому слову (Blueprint, Material, Niagara, PCG, Sequencer, UMG, ControlRig).",
+                },
+            },
+        },
+    },
+    {
+        "name": "epic_mcp_describe_toolset",
+        "description": "Получить описания и точные схемы параметров (inputSchema) инструментов указанного toolset'а или списка инструментов Epic Unreal MCP.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "toolset_or_tools": {
+                    "type": "STRING",
+                    "description": "Имя toolset'а из epic_mcp_list_toolsets (например, ToolsetRegistry.AgentSkillToolset, PCGToolset.PCGToolset) или имена через запятую.",
+                },
+            },
+            "required": ["toolset_or_tools"],
+        },
+    },
+    {
+        "name": "epic_mcp_call_tool",
+        "description": "Выполнить инструмент официального Epic Unreal MCP (включая графы Blueprint/Material/Niagara/PCG/UMG/ControlRig, Sequencer, SemanticSearchToolset и ProgrammaticToolset).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "tool_name": {
+                    "type": "STRING",
+                    "description": "Точное поле name инструмента из describe_toolset (например, ToolsetRegistry.AgentSkillToolset.ListSkills или PCGToolset.PCGToolset.CreateGraph).",
+                },
+                "arguments_json": {
+                    "type": "STRING",
+                    "description": "JSON-строка с объектом аргументов инструмента (например, '{\\"asset_path\\": \\"/Game/...\\"}'). Если аргументов нет, передай '{}'.",
+                },
+            },
+            "required": ["tool_name"],
+        },
+    },
+    {
+        "name": "epic_mcp_read_skill",
+        "description": "Прочитать список или инструкцию встроенного навыка Epic UE 5.8 (ToolsetRegistry.AgentSkillToolset) перед изменением сложных графов.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "skill_name": {
+                    "type": "STRING",
+                    "description": "Путь или имя навыка из ListSkills (например, /Game/Skills/MySkill.MySkill_C). Оставь пустым, чтобы получить список доступных навыков.",
+                },
+            },
+        },
+    },
+]
+
+
+def validate_local_epic_mcp_url(raw_url: str | None) -> tuple[str, str, int]:
+    candidate = (raw_url or EPIC_MCP_DEFAULT_URL).strip() or EPIC_MCP_DEFAULT_URL
+    parsed = urllib.parse.urlsplit(candidate)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Epic MCP URL должен начинаться с http:// или https://: {candidate}")
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(
+            f"Официальный Epic Unreal MCP не защищён токеном и должен использоваться строго на 127.0.0.1 (получен адрес: {host or 'пусто'})."
+        )
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return parsed.geturl(), host, int(port)
+
+
+def probe_epic_mcp_status(epic_url: str | None = None, enabled: bool = True, timeout: float = 0.7) -> dict:
+    try:
+        clean_url, host, port = validate_local_epic_mcp_url(epic_url)
+    except Exception as exc:
+        return {
+            "enabled": bool(enabled),
+            "status": "invalid_url",
+            "url": str(epic_url or "").strip(),
+            "port": 8000,
+            "error": str(exc),
+        }
+    if not enabled:
+        return {
+            "enabled": False,
+            "status": "disabled",
+            "url": clean_url,
+            "host": host,
+            "port": port,
+        }
+    probe_timeout = max(0.15, min(float(timeout or 0.7), 1.5))
+    loopback_timeout = min(probe_timeout, 0.35) if host in ("localhost", "127.0.0.1", "::1") else probe_timeout
+    hosts_to_try = ("127.0.0.1", "::1") if host == "localhost" else (host,)
+    for candidate_host in hosts_to_try:
+        try:
+            with socket.create_connection((candidate_host, port), timeout=loopback_timeout):
+                pass
+            return {
+                "enabled": True,
+                "status": "available",
+                "url": clean_url,
+                "host": host,
+                "port": port,
+            }
+        except OSError:
+            continue
+    return {
+        "enabled": True,
+        "status": "offline",
+        "url": clean_url,
+        "host": host,
+        "port": port,
+    }
+
+
+def format_dual_channel_status(
+    bridge_info: dict,
+    epic_info: dict,
+    expected_proto: int = 2,
+    expected_rev: int = 4,
+    bridge_channel_enabled: bool = True,
+) -> str:
+    if not epic_info.get("enabled") or epic_info.get("status") == "disabled":
+        epic_part = "Epic MCP выкл"
+    elif epic_info.get("status") == "invalid_url":
+        epic_part = "Epic MCP ошибка URL"
+    elif epic_info.get("status") in ("available", "ready"):
+        epic_part = f"Epic MCP :{epic_info.get('port', 8000)}"
+    else:
+        epic_part = f"Epic MCP нет :{epic_info.get('port', 8000)}"
+
+    st = bridge_info.get("status")
+    if not bridge_channel_enabled or st == "disabled":
+        if bridge_info.get("editor_running") or st == "bridge_ready":
+            return f"UE 5.8: открыт (Мост выкл | {epic_part})"
+        closed_parts: list[str] = ["Мост выкл"]
+        if not epic_info.get("enabled") or epic_info.get("status") == "disabled":
+            closed_parts.append("Epic MCP выкл")
+        elif epic_info.get("status") in ("available", "ready"):
+            closed_parts.append(f"Epic MCP :{epic_info.get('port', 8000)}")
+        return "UE 5.8: закрыт" + (f" ({' | '.join(closed_parts)})" if closed_parts else "")
+
+    if st == "bridge_ready":
+        proto = int(bridge_info.get("protocol") or 1)
+        rev = int(bridge_info.get("revision") or 1)
+        port = bridge_info.get("port")
+        if proto < expected_proto:
+            bridge_part = f"обновите мост для MCP :{port}"
+        elif rev < expected_rev:
+            bridge_part = f"обновите и перезапустите UE :{port}"
+        else:
+            bridge_part = f"Мост v{proto}.{rev} :{port}"
+        return f"UE 5.8: открыт ({bridge_part} | {epic_part})"
+    if st == "editor_no_bridge":
+        bridge_part = "перезапустите UE для моста" if bridge_info.get("installed") else "мост не установлен"
+        return f"UE 5.8: открыт ({bridge_part} | {epic_part})"
+
+    closed_parts = []
+    if bridge_info.get("installed"):
+        closed_parts.append("мост готов")
+    if not epic_info.get("enabled") or epic_info.get("status") == "disabled":
+        closed_parts.append("Epic MCP выкл")
+    elif epic_info.get("status") in ("available", "ready"):
+        closed_parts.append(f"Epic MCP :{epic_info.get('port', 8000)}")
+    return "UE 5.8: закрыт" + (f" ({' | '.join(closed_parts)})" if closed_parts else "")
+
+
+def maybe_record_epic_security_notice(base_dir: Path, epic_info: dict) -> str | None:
+    if not epic_info.get("enabled") or epic_info.get("status") not in ("available", "ready"):
+        return None
+    settings = load_settings(base_dir)
+    if settings.get("epic_mcp_notice_shown"):
+        return None
+    settings["epic_mcp_notice_shown"] = True
+    write_json(base_dir / CONFIG_FILE, settings)
+    return (
+        f"ℹ Обнаружен официальный Epic Unreal MCP ({epic_info.get('url') or EPIC_MCP_DEFAULT_URL}). "
+        "Памятка безопасности: этот встроенный канал UE 5.8 не защищён токеном авторизации и должен использоваться строго локально на 127.0.0.1."
+    )
+
+
+class EpicMcpError(RuntimeError):
+    def __init__(self, message: str, http_status: int | None = None, rpc_code: int | None = None):
+        super().__init__(message)
+        self.http_status = http_status
+        self.rpc_code = rpc_code
+
+
+def _parse_mcp_sse_payload(raw_text: str, req_id: int | str | None = None) -> dict:
+    events: list[dict] = []
+    data_lines: list[str] = []
+
+    def flush_event() -> None:
+        if not data_lines:
+            return
+        joined = "\\n".join(data_lines).strip()
+        data_lines.clear()
+        if not joined or joined == "[DONE]":
+            return
+        try:
+            obj = json.loads(joined)
+            if isinstance(obj, dict):
+                events.append(obj)
+        except Exception:
+            pass
+
+    for line in (raw_text or "").splitlines():
+        clean = line.rstrip("\\r")
+        if clean == "":
+            flush_event()
+        elif clean.startswith(":"):
+            continue
+        elif clean.startswith("data:"):
+            data_lines.append(clean[5:].lstrip(" "))
+    flush_event()
+
+    if not events:
+        raise EpicMcpError("Сервер Epic Unreal MCP вернул пустой или некорректный SSE-ответ.")
+    if req_id is not None:
+        for ev in events:
+            if ev.get("id") == req_id and ("result" in ev or "error" in ev):
+                return ev
+    for ev in reversed(events):
+        if "result" in ev or "error" in ev:
+            return ev
+    return events[-1]
+
+
+def _matches_epic_verb_prefix(raw_leaf: str, verbs: tuple[str, ...]) -> str | None:
+    low_leaf = raw_leaf.lower()
+    for verb in verbs:
+        if low_leaf == verb or low_leaf.startswith(verb + "_"):
+            return verb
+        if low_leaf.startswith(verb) and len(raw_leaf) > len(verb):
+            next_ch = raw_leaf[len(verb)]
+            if next_ch.isupper() or not next_ch.isalpha():
+                return verb
+    return None
+
+
+def classify_epic_mcp_tool_safety(tool_name: str, tool_meta: dict | None = None) -> tuple[bool, str]:
+    raw = str(tool_name or "").strip()
+    low = raw.lower()
+    if not raw:
+        return False, "empty_tool_name"
+    toolset_full = raw.rsplit(".", 1)[0].lower() if "." in raw else ""
+    toolset_leaf = toolset_full.rsplit(".", 1)[-1]
+    raw_short = raw.rsplit(".", 1)[-1].rsplit(":", 1)[-1].rsplit("/", 1)[-1]
+
+    if "programmatic" in toolset_full or "programmatictoolset" in low:
+        return False, "programmatic_toolset_requires_confirmation"
+
+    if isinstance(tool_meta, dict):
+        ann = tool_meta.get("annotations") if isinstance(tool_meta.get("annotations"), dict) else {}
+        if ann.get("readOnlyHint") is True:
+            return True, "annotations.readOnlyHint=True"
+        if ann.get("readOnlyHint") is False or ann.get("destructiveHint") is True:
+            return False, "annotations.mutating_or_destructive"
+
+    mutating_verbs = ("set", "add", "create", "delete", "remove", "update", "write", "modify", "clear", "rebuild")
+    if toolset_leaf == "semanticsearchtoolset" or low == "semanticsearchtoolset":
+        if not _matches_epic_verb_prefix(raw_short, mutating_verbs):
+            return True, "SemanticSearchToolset"
+
+    if toolset_leaf == "logstoolset" and _matches_epic_verb_prefix(raw_short, ("get",)):
+        return True, "LogsToolset.get_*"
+
+    matched_verb = _matches_epic_verb_prefix(raw_short, EPIC_MCP_READ_VERBS)
+    if matched_verb:
+        return True, f"read_prefix:{matched_verb}"
+
+    return False, "mutating_or_unknown"
+
+
+class EpicMcpClient:
+    """Клиент Streamable HTTP для официального Epic Unreal MCP (http://127.0.0.1:8000/mcp)."""
+
+    def __init__(self, endpoint_url: str = EPIC_MCP_DEFAULT_URL, timeout: float = 30.0):
+        clean_url, _host, _port = validate_local_epic_mcp_url(endpoint_url)
+        self.endpoint_url = clean_url
+        self.timeout = float(timeout or 30.0)
+        self._lock = threading.RLock()
+        self._session_id: str | None = None
+        self._initialized: bool = False
+        self._rpc_id: int = 0
+        self._server_info: dict = {}
+        self._capabilities: dict = {}
+        self._tools_cache: list[dict] | None = None
+        self._tools_by_name: dict[str, dict] = {}
+        self._described_tools: dict[str, dict] = {}
+        self._toolset_of_tool: dict[str, str] = {}
+        self._known_toolsets: set[str] = set()
+        self._preloaded_context: str | None = None
+        self._preloaded_ts: float = 0.0
+
+    def reset_session(self) -> None:
+        with self._lock:
+            self._session_id = None
+            self._initialized = False
+            self._tools_cache = None
+            self._tools_by_name.clear()
+            self._toolset_of_tool.clear()
+            self._known_toolsets.clear()
+            self._described_tools.clear()
+            self._preloaded_context = None
+            self._preloaded_ts = 0.0
+            _HTTP_KEEPALIVE_POOL.invalidate(self.endpoint_url)
+
+    def _next_id(self) -> int:
+        self._rpc_id += 1
+        return self._rpc_id
+
+    def _send_http(self, payload: dict, expect_response: bool = True, timeout: float | None = None) -> tuple[dict | None, str | None]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req_timeout = float(timeout or self.timeout)
+        try:
+            status, resp_headers, raw_bytes = _HTTP_KEEPALIVE_POOL.request(
+                "POST",
+                self.endpoint_url,
+                body=data,
+                headers=headers,
+                timeout=req_timeout,
+                stream_sse=expect_response,
+                sse_req_id=payload.get("id"),
+            )
+        except (http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise EpicMcpError(
+                f"Не удалось подключиться к Epic Unreal MCP ({self.endpoint_url}): {exc}"
+            ) from exc
+
+        resp_sid = (resp_headers.get("mcp-session-id") or "").strip() or None
+        ctype = (resp_headers.get("content-type") or "").lower()
+        if status >= 400:
+            err_raw = raw_bytes.decode("utf-8", errors="replace")
+            msg = err_raw.strip() or f"HTTP {status}"
+            try:
+                err_obj = json.loads(err_raw)
+                if isinstance(err_obj, dict) and isinstance(err_obj.get("error"), dict):
+                    msg = str(err_obj["error"].get("message") or msg)
+            except Exception:
+                pass
+            raise EpicMcpError(f"Epic MCP HTTP {status}: {msg}", http_status=status)
+
+        if not raw_bytes.strip():
+            return (None if not expect_response else {}), resp_sid
+
+        text = raw_bytes.decode("utf-8-sig", errors="replace")
+        if "text/event-stream" in ctype or text.lstrip().startswith(("event:", "data:", ":")):
+            parsed = _parse_mcp_sse_payload(text, payload.get("id"))
+        else:
+            try:
+                parsed = json.loads(text)
+            except Exception as exc:
+                raise EpicMcpError(f"Некорректный JSON от Epic Unreal MCP: {text[:300]}") from exc
+            if not isinstance(parsed, dict):
+                raise EpicMcpError("Сервер Epic Unreal MCP вернул неожиданный формат ответа.")
+
+        if isinstance(parsed.get("error"), dict):
+            err_d = parsed["error"]
+            raise EpicMcpError(
+                str(err_d.get("message") or "Ошибка JSON-RPC Epic Unreal MCP"),
+                rpc_code=err_d.get("code"),
+            )
+        return parsed, resp_sid
+
+    def ensure_initialized(self) -> None:
+        with self._lock:
+            if self._initialized and self._session_id:
+                return
+            init_req = {
+                "jsonrpc": "2.0",
+                "id": self._next_id(),
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": EPIC_MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "ue-ai-agent", "version": APP_VERSION},
+                },
+            }
+            resp, sid = self._send_http(init_req, expect_response=True, timeout=min(self.timeout, 15.0))
+            if sid:
+                self._session_id = sid
+            result = (resp or {}).get("result") or {}
+            if isinstance(result, dict):
+                self._server_info = result.get("serverInfo") if isinstance(result.get("serverInfo"), dict) else {}
+                self._capabilities = result.get("capabilities") if isinstance(result.get("capabilities"), dict) else {}
+
+            notif_req = {
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+            }
+            _, notif_sid = self._send_http(notif_req, expect_response=False, timeout=min(self.timeout, 10.0))
+            if notif_sid and not self._session_id:
+                self._session_id = notif_sid
+            self._initialized = True
+
+    def _rpc(self, method: str, params: dict | None = None, timeout: float | None = None, _retried: bool = False) -> dict:
+        with self._lock:
+            self.ensure_initialized()
+            req_id = self._next_id()
+            payload: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
+            if params is not None:
+                payload["params"] = params
+            try:
+                resp, sid = self._send_http(payload, expect_response=True, timeout=timeout)
+                if sid:
+                    self._session_id = sid
+                res = (resp or {}).get("result")
+                return res if isinstance(res, dict) else {}
+            except EpicMcpError as exc:
+                msg_low = str(exc).lower()
+                is_stale_session = exc.http_status in (400, 404, 410) or (
+                    "session" in msg_low and ("invalid" in msg_low or "expired" in msg_low or "not found" in msg_low or "unknown" in msg_low)
+                )
+                if is_stale_session and not _retried:
+                    self.reset_session()
+                    return self._rpc(method, params, timeout=timeout, _retried=True)
+                raise
+
+    def list_tools(self, force_refresh: bool = False) -> list[dict]:
+        with self._lock:
+            if self._tools_cache is not None and not force_refresh:
+                return list(self._tools_cache)
+            all_tools: list[dict] = []
+            cursor: str | None = None
+            for _page in range(50):
+                params = {"cursor": cursor} if cursor else {}
+                res = self._rpc("tools/list", params)
+                batch = res.get("tools") or []
+                for item in batch:
+                    if isinstance(item, dict) and item.get("name"):
+                        all_tools.append(item)
+                next_cur = res.get("nextCursor")
+                cursor = str(next_cur) if next_cur else None
+                if not cursor:
+                    break
+            self._tools_cache = all_tools
+            self._tools_by_name = {str(t["name"]): t for t in all_tools if t.get("name")}
+            return list(all_tools)
+
+    def _is_meta_toolset_server(self) -> bool:
+        tools = self.list_tools()
+        names = {str(t.get("name") or "") for t in tools}
+        return {"list_toolsets", "describe_toolset", "call_tool"}.issubset(names)
+
+    def _cache_described_items(self, raw_obj, toolset_hint: str = "") -> None:
+        candidates: list[dict] = []
+        resolved_ts = str(toolset_hint or "").strip()
+        if isinstance(raw_obj, list):
+            candidates = [x for x in raw_obj if isinstance(x, dict)]
+        elif isinstance(raw_obj, dict):
+            if raw_obj.get("name") and (isinstance(raw_obj.get("tools"), list) or isinstance(raw_obj.get("functions"), list)):
+                resolved_ts = str(raw_obj.get("name") or resolved_ts).strip()
+            if isinstance(raw_obj.get("tools"), list):
+                candidates = [x for x in raw_obj["tools"] if isinstance(x, dict)]
+            elif isinstance(raw_obj.get("functions"), list):
+                candidates = [x for x in raw_obj["functions"] if isinstance(x, dict)]
+            elif raw_obj.get("name"):
+                candidates = [raw_obj]
+        if resolved_ts:
+            self._known_toolsets.add(resolved_ts)
+        for td in candidates:
+            nm = str(td.get("name") or "").strip()
+            if not nm:
+                continue
+            self._described_tools[nm] = td
+            if resolved_ts:
+                self._toolset_of_tool[nm] = resolved_ts
+                if "." not in nm:
+                    full_nm = f"{resolved_ts}.{nm}"
+                    self._described_tools[full_nm] = td
+                    self._toolset_of_tool[full_nm] = resolved_ts
+
+    def _normalize_call_result(self, rpc_res: dict) -> dict:
+        is_error = bool(rpc_res.get("isError", False))
+        texts: list[str] = []
+        image_payload: dict | None = None
+        for item in rpc_res.get("content") or []:
+            if not isinstance(item, dict):
+                continue
+            ctype = str(item.get("type") or "")
+            if ctype == "text" and item.get("text") is not None:
+                texts.append(str(item["text"]))
+            elif ctype == "image" and item.get("data"):
+                image_payload = {
+                    "mimeType": str(item.get("mimeType") or "image/png"),
+                    "data": str(item["data"]),
+                }
+        structured = rpc_res.get("structuredContent")
+        combined_text = "\\n".join(texts).strip()
+        parsed_data = structured
+        if parsed_data is None and combined_text:
+            with contextlib.suppress(Exception):
+                parsed_data = json.loads(combined_text)
+
+        out: dict = {"ok": not is_error}
+        if parsed_data is not None:
+            out["data"] = parsed_data
+        elif combined_text:
+            out["text"] = combined_text[:28000]
+        if is_error:
+            out["error"] = combined_text[:2000] or "Инструмент Epic Unreal MCP вернул ошибку."
+        if image_payload is not None:
+            out["image"] = image_payload
+        return out
+
+    def raw_call_tool(self, name: str, arguments: dict | None = None, timeout: float | None = None) -> dict:
+        rpc_res = self._rpc("tools/call", {"name": name, "arguments": arguments or {}}, timeout=timeout)
+        return self._normalize_call_result(rpc_res)
+
+    def get_tool_meta(self, tool_name: str) -> dict | None:
+        with self._lock:
+            self.list_tools()
+            if tool_name in self._described_tools:
+                return self._described_tools[tool_name]
+            if tool_name in self._tools_by_name:
+                return self._tools_by_name[tool_name]
+            short = tool_name.rsplit(".", 1)[-1]
+            return self._described_tools.get(short) or self._tools_by_name.get(short)
+
+    def list_toolsets_summary(self, filter_text: str = "") -> dict:
+        flt = str(filter_text or "").strip().lower()
+        tools = self.list_tools()
+        if self._is_meta_toolset_server():
+            meta_def = self._tools_by_name.get("list_toolsets") or {}
+            props = (meta_def.get("inputSchema") or {}).get("properties") or {}
+            call_args: dict = {}
+            if flt:
+                for key in ("filter", "query", "pattern", "search"):
+                    if key in props:
+                        call_args[key] = filter_text.strip()
+                        break
+            res = self.raw_call_tool("list_toolsets", call_args)
+            if not res.get("ok"):
+                return res
+            data = res.get("data")
+            if flt and data is not None:
+                if isinstance(data, list):
+                    filtered = [x for x in data if flt in json.dumps(x, ensure_ascii=False).lower()]
+                    res["data"] = filtered
+                elif isinstance(data, dict) and isinstance(data.get("toolsets"), list):
+                    res["data"] = {
+                        **data,
+                        "toolsets": [x for x in data["toolsets"] if flt in json.dumps(x, ensure_ascii=False).lower()],
+                    }
+            elif flt and isinstance(res.get("text"), str):
+                lines = [ln for ln in res["text"].splitlines() if flt in ln.lower()]
+                res["text"] = "\\n".join(lines) if lines else f"По фильтру '{filter_text}' ничего не найдено."
+            res["mode"] = "meta_toolsets"
+            return res
+
+        groups: dict[str, list[dict]] = {}
+        for td in tools:
+            name = str(td.get("name") or "")
+            desc = str(td.get("description") or "")
+            if flt and flt not in name.lower() and flt not in desc.lower():
+                continue
+            toolset = name.split(".", 1)[0] if "." in name else (
+                str((td.get("annotations") or {}).get("category") or td.get("toolset") or "General")
+            )
+            ro, _why = classify_epic_mcp_tool_safety(name, td)
+            groups.setdefault(toolset, []).append(
+                {
+                    "name": name,
+                    "readOnly": ro,
+                    "summary": desc.splitlines()[0][:140] if desc else "",
+                }
+            )
+        return {
+            "ok": True,
+            "mode": "direct_tools",
+            "toolsets_count": len(groups),
+            "toolsets": {k: {"count": len(v), "tools": v[:40]} for k, v in sorted(groups.items())},
+        }
+
+    def describe_toolset(self, toolset_or_tools: str) -> dict:
+        raw_req = str(toolset_or_tools or "").strip()
+        if not raw_req:
+            return {"ok": False, "error": "Укажите имя toolset'а или инструментов."}
+        items = [x.strip() for x in raw_req.split(",") if x.strip()][:8]
+        tools = self.list_tools()
+
+        def _parent_toolset_candidate(name: str) -> str:
+            clean = str(name or "").strip()
+            if "." not in clean:
+                return ""
+            return clean.rsplit(".", 1)[0].strip()
+
+        if not self._is_meta_toolset_server():
+            def _match_direct_tools(query: str) -> list[dict]:
+                q = query.lower()
+                found: list[dict] = []
+                for td in tools:
+                    nm = str(td.get("name") or "")
+                    low_nm = nm.lower()
+                    toolset = low_nm.split(".", 1)[0] if "." in low_nm else ""
+                    if q == low_nm or q == toolset or low_nm.startswith(q + "."):
+                        found.append(td)
+                return found
+
+            matched: list[dict] = []
+            seen_names: set[str] = set()
+            fallbacks: list[dict[str, str]] = []
+            for item in items:
+                found_tds = _match_direct_tools(item)
+                if not found_tds:
+                    parent = _parent_toolset_candidate(item)
+                    if parent and parent != item:
+                        parent_tds = _match_direct_tools(parent)
+                        if parent_tds:
+                            found_tds = parent_tds
+                            fallbacks.append({"from": item, "resolved_toolset": parent})
+                for td in found_tds:
+                    nm = str(td.get("name") or "")
+                    if not nm or nm in seen_names:
+                        continue
+                    seen_names.add(nm)
+                    matched.append(
+                        {
+                            "name": nm,
+                            "description": td.get("description") or "",
+                            "annotations": td.get("annotations") or {},
+                            "inputSchema": td.get("inputSchema") or {},
+                        }
+                    )
+                    self._described_tools[nm] = td
+            if not matched:
+                return {"ok": False, "error": f"Toolset или инструменты не найдены: {raw_req}"}
+            out: dict = {"ok": True, "mode": "direct_tools", "count": len(matched), "tools": matched}
+            if len(fallbacks) == 1 and len(items) == 1:
+                fb = fallbacks[0]
+                out["fallback_from"] = fb["from"]
+                out["resolved_toolset"] = fb["resolved_toolset"]
+                out["note"] = (
+                    f"Инструмент или toolset '{fb['from']}' не найден; "
+                    f"автоматически описан родительский toolset '{fb['resolved_toolset']}'."
+                )
+            elif fallbacks:
+                out["fallbacks"] = fallbacks
+            return out
+
+        meta_def = self._tools_by_name.get("describe_toolset") or {}
+        schema = meta_def.get("inputSchema") or {}
+        props = schema.get("properties") or {}
+        req_fields = list(schema.get("required") or [])
+        arr_key = next((k for k in ("toolsets", "tools", "names") if k in props), None)
+        str_key = next((k for k in ("toolset", "toolset_name", "name", "tool", "query") if k in props), None)
+
+        def _call_single_describe(target: str) -> dict:
+            if str_key:
+                call_payload = {str_key: target}
+            elif arr_key:
+                call_payload = {arr_key: [target]}
+            else:
+                call_payload = {(req_fields[0] if req_fields else "toolset"): target}
+            try:
+                return self.raw_call_tool("describe_toolset", call_payload)
+            except EpicMcpError as exc:
+                if exc.rpc_code is not None and exc.http_status is None:
+                    return {"ok": False, "error": str(exc)}
+                raise
+
+        def _describe_one_with_fallback(item: str) -> dict:
+            res = _call_single_describe(item)
+            if res.get("ok"):
+                if res.get("data") is not None:
+                    self._cache_described_items(res["data"], toolset_hint=item)
+                return res
+            parent = _parent_toolset_candidate(item)
+            if parent and parent != item:
+                fb_res = _call_single_describe(parent)
+                if fb_res.get("ok"):
+                    if fb_res.get("data") is not None:
+                        self._cache_described_items(fb_res["data"], toolset_hint=parent)
+                    return {
+                        **fb_res,
+                        "fallback_from": item,
+                        "resolved_toolset": parent,
+                        "note": (
+                            f"Передано имя инструмента '{item}'; "
+                            f"автоматически описан родительский toolset '{parent}'."
+                        ),
+                    }
+                first_err = str(res.get("error") or "").strip()
+                second_err = str(fb_res.get("error") or "").strip()
+                err_msg = second_err or first_err or f"Toolset '{item}' (и родительский '{parent}') не найден."
+                if first_err and second_err and first_err != second_err:
+                    err_msg = f"{first_err} | Авто-фолбэк '{parent}': {second_err}"
+                return {
+                    **fb_res,
+                    "ok": False,
+                    "fallback_tried": parent,
+                    "error": err_msg,
+                }
+            return res
+
+        if len(items) > 1 and arr_key:
+            res = self.raw_call_tool("describe_toolset", {arr_key: items})
+            if res.get("ok"):
+                if res.get("data") is not None:
+                    self._cache_described_items(res["data"])
+                return res
+            if not any("." in it for it in items):
+                return res
+
+        combined: list[dict] = []
+        for item in items:
+            item_res = _describe_one_with_fallback(item)
+            if len(items) == 1:
+                return item_res
+            combined.append({"query": item, **item_res})
+        any_ok = any(bool(r.get("ok")) for r in combined)
+        out_batch: dict = {"ok": any_ok, "results": combined}
+        if not any_ok:
+            first_err = next((str(r.get("error") or "").strip() for r in combined if r.get("error")), "")
+            if first_err:
+                out_batch["error"] = first_err
+        return out_batch
+
+
+    def call_epic_tool(self, tool_name: str, arguments: dict | None = None, timeout: float | None = None) -> dict:
+        clean_name = str(tool_name or "").strip()
+        if not clean_name:
+            return {"ok": False, "error": "Укажите имя инструмента Epic MCP."}
+        args_dict = arguments if isinstance(arguments, dict) else {}
+        self.list_tools()
+
+        if clean_name in self._tools_by_name or not self._is_meta_toolset_server():
+            return self.raw_call_tool(clean_name, args_dict, timeout=timeout)
+
+        meta_def = self._tools_by_name.get("call_tool") or {}
+        schema = meta_def.get("inputSchema") or {}
+        props = schema.get("properties") or {}
+
+        name_key = next((k for k in ("tool_name", "name", "tool") if k in props), "name")
+        args_key = next((k for k in ("arguments", "args", "parameters", "params", "input") if k in props), "arguments")
+        toolset_key = next((k for k in ("toolset_name", "toolset") if k in props), None)
+
+        payload_args: dict = {}
+        known_ts = self._toolset_of_tool.get(clean_name)
+        if toolset_key:
+            if known_ts:
+                fn_part = clean_name[len(known_ts) + 1:] if clean_name.startswith(known_ts + ".") else clean_name.rsplit(".", 1)[-1]
+                payload_args[toolset_key] = known_ts
+                payload_args[name_key] = fn_part
+            elif "." in clean_name:
+                ts_part, fn_part = clean_name.rsplit(".", 1)
+                payload_args[toolset_key] = ts_part
+                payload_args[name_key] = fn_part
+            else:
+                payload_args[name_key] = clean_name
+        else:
+            payload_args[name_key] = clean_name
+
+        if str(props.get(args_key, {}).get("type") or "").lower() == "string":
+            payload_args[args_key] = json.dumps(args_dict, ensure_ascii=False)
+        else:
+            payload_args[args_key] = args_dict
+
+        return self.raw_call_tool("call_tool", payload_args, timeout=timeout)
+
+    def read_skill(self, skill_name: str = "") -> dict:
+        target_skill = str(skill_name or "").strip()
+        self.list_tools()
+
+        def _collect_skill_tools() -> list[dict]:
+            seen_names: set[str] = set()
+            collected: list[dict] = []
+            for source in (self._tools_by_name, self._described_tools):
+                for td in source.values():
+                    nm = str(td.get("name") or "").strip()
+                    if not nm or nm in seen_names:
+                        continue
+                    if "skill" in nm.lower():
+                        seen_names.add(nm)
+                        collected.append(td)
+            agent_tools = [t for t in collected if "agentskill" in str(t.get("name") or "").lower()]
+            return agent_tools or collected
+
+        skill_tools = _collect_skill_tools()
+        if not skill_tools and self._is_meta_toolset_server():
+            for ts_cand in ("ToolsetRegistry.AgentSkillToolset", "AgentSkillToolset"):
+                desc_res = self.describe_toolset(ts_cand)
+                if desc_res.get("ok"):
+                    break
+            skill_tools = _collect_skill_tools()
+        if not skill_tools:
+            return {
+                "ok": False,
+                "error": "Встроенный набор навыков AgentSkillToolset не обнаружен на сервере Epic Unreal MCP.",
+            }
+
+        if not target_skill:
+            list_td = next(
+                (t for t in skill_tools if "list" in str(t.get("name") or "").lower()),
+                None,
+            )
+            if list_td is not None:
+                return self.call_epic_tool(str(list_td["name"]), {})
+            return {
+                "ok": True,
+                "available_skill_tools": [str(t.get("name")) for t in skill_tools],
+            }
+
+        read_td = next(
+            (
+                t for t in skill_tools
+                if any(k in str(t.get("name") or "").lower() for k in ("read", "get", "load", "fetch"))
+                and "list" not in str(t.get("name") or "").lower()
+            ),
+            skill_tools[0],
+        )
+        schema = read_td.get("inputSchema") or {}
+        props = schema.get("properties") or {}
+        req_fields = list(schema.get("required") or [])
+        arg_key = next((k for k in ("skillPaths", "skill_paths", "skill_name", "name", "skill", "id") if k in props), None)
+        if not arg_key:
+            arg_key = req_fields[0] if req_fields else "skill_name"
+        prop_type = str((props.get(arg_key) or {}).get("type") or "").lower()
+        if prop_type == "array":
+            arg_val = [x.strip() for x in target_skill.split(",") if x.strip()] or [target_skill]
+        else:
+            arg_val = target_skill
+        return self.call_epic_tool(str(read_td["name"]), {arg_key: arg_val})
+
+    def get_preloaded_context(self, ttl: float = 120.0) -> str:
+        with self._lock:
+            if self._preloaded_context is not None and (time.monotonic() - self._preloaded_ts) < ttl:
+                return self._preloaded_context
+
+            sections: list[str] = []
+            ts_res = self.list_toolsets_summary()
+            ts_lines: list[str] = []
+            if ts_res.get("ok"):
+                data = ts_res.get("data")
+                if isinstance(data, list):
+                    for item in data[:40]:
+                        if isinstance(item, dict):
+                            nm = str(item.get("name") or "").strip()
+                            desc = str(item.get("description") or "").splitlines()[0][:90] if item.get("description") else ""
+                            if nm:
+                                ts_lines.append(f"  - {nm}" + (f": {desc}" if desc else ""))
+                        elif isinstance(item, str) and item.strip():
+                            ts_lines.append(f"  - {item.strip()}")
+                elif isinstance(data, dict):
+                    if isinstance(data.get("toolsets"), list):
+                        for item in data["toolsets"][:40]:
+                            if isinstance(item, dict):
+                                nm = str(item.get("name") or "").strip()
+                                desc = str(item.get("description") or "").splitlines()[0][:90] if item.get("description") else ""
+                                if nm:
+                                    ts_lines.append(f"  - {nm}" + (f": {desc}" if desc else ""))
+                            elif isinstance(item, str) and item.strip():
+                                ts_lines.append(f"  - {item.strip()}")
+                    elif isinstance(data.get("toolsets"), dict):
+                        for nm, info in list(data["toolsets"].items())[:40]:
+                            cnt = info.get("count", "") if isinstance(info, dict) else ""
+                            ts_lines.append(f"  - {nm}" + (f" ({cnt} инстр.)" if cnt != "" else ""))
+                elif isinstance(ts_res.get("text"), str) and ts_res["text"].strip():
+                    for ln in ts_res["text"].splitlines()[:30]:
+                        if ln.strip():
+                            ts_lines.append(f"  {ln.strip()[:120]}")
+            if ts_lines:
+                sections.append("Toolset'ы Epic MCP:\\n" + "\\n".join(ts_lines)[:2200])
+
+            skills_res: dict = {}
+            with contextlib.suppress(Exception):
+                skills_res = self.read_skill("")
+            if skills_res.get("ok"):
+                sdata = skills_res.get("data")
+                skill_names: list[str] = []
+                if isinstance(sdata, dict):
+                    rv = sdata.get("returnValue") if isinstance(sdata.get("returnValue"), dict) else None
+                    if rv is not None:
+                        skill_names = [str(k) for k in list(rv.keys())[:40]]
+                    elif isinstance(sdata.get("skills"), list):
+                        skill_names = [str(x) for x in sdata["skills"][:40]]
+                elif isinstance(sdata, list):
+                    skill_names = [str(x) for x in sdata[:40]]
+                if skill_names:
+                    sections.append("Навыки AgentSkillToolset: " + ", ".join(skill_names)[:1400])
+
+            result_text = ""
+            if sections:
+                result_text = (
+                    "Предзагруженный каталог Epic Unreal MCP (используй эти имена сразу в epic_mcp_describe_toolset / epic_mcp_read_skill без лишнего шага обзора):\\n"
+                    + "\\n".join(sections)
+                )
+            self._preloaded_context = result_text
+            self._preloaded_ts = time.monotonic()
+            return result_text
+
+
+_EPIC_MCP_CLIENTS_LOCK = threading.Lock()
+_EPIC_MCP_CLIENTS: dict[str, EpicMcpClient] = {}
+
+
+def get_epic_mcp_client(epic_url: str | None = None) -> EpicMcpClient:
+    clean_url, _host, _port = validate_local_epic_mcp_url(epic_url)
+    with _EPIC_MCP_CLIENTS_LOCK:
+        client = _EPIC_MCP_CLIENTS.get(clean_url)
+        if client is None:
+            client = EpicMcpClient(clean_url)
+            _EPIC_MCP_CLIENTS[clean_url] = client
+        return client
+
+
+def build_compact_mcp_context(root: Path) -> str:
+    paths = list_project_context_paths(root)
+    lines = [
+        "Файлы проекта (читай нужные через project_read_file):",
+        *(f"- {p}" for p in paths[:200]),
+    ]
+    for fp in [*sorted(root.glob("*.uproject")), root / "AGENTS.md", root / SUMMARY_REL_PATH]:
+        if fp.is_file() and not is_reparse_or_link(fp):
+            try:
+                rel = fp.relative_to(root).as_posix()
+                txt = fp.read_text(encoding="utf-8-sig", errors="replace")[:8000]
+                lines.append(f"\\n=== {rel} ===\\n{txt}")
+            except Exception:
+                pass
+    return "\\n".join(lines)
+
+
+def _strip_bridge_tool_for_gemini(tool_item: dict) -> dict:
+    return {
+        "name": str(tool_item["name"]),
+        "description": str(tool_item.get("description") or ""),
+        "parameters": tool_item.get("parameters") or {"type": "OBJECT", "properties": {}},
+    }
+
+
+def _collect_mcp_function_declarations(
+    root: Path,
+    base_dir: Path,
+    epic_enabled: bool = True,
+    epic_url: str = EPIC_MCP_DEFAULT_URL,
+    bridge_enabled: bool = True,
+) -> tuple[list[dict], dict, dict]:
+    if bridge_enabled:
+        probe = probe_ue_bridge_status(root, base_dir)
+    else:
+        installed = (root.resolve() / "Content" / "Python" / "ue_editor_bridge.py").is_file()
+        probe = {"enabled": False, "status": "disabled", "installed": installed}
+    epic_probe = probe_epic_mcp_status(epic_url, enabled=epic_enabled)
+    decls = [dict(t) for t in LOCAL_MCP_TOOL_DECLARATIONS]
+    bridge_ready = bool(bridge_enabled) and probe.get("status") == "bridge_ready" and int(probe.get("protocol") or 1) >= 2
+    if bridge_ready:
+        try:
+            bridge_tools = list_bridge_tools(root, base_dir, probe=probe)
+            decls.extend(_strip_bridge_tool_for_gemini(t) for t in bridge_tools)
+        except Exception:
+            bridge_ready = False
+    if not bridge_ready:
+        # Even when bridge is disabled, offline, or outdated, keep ue_get_output_log available via local fallback
+        decls.append(
+            {
+                "name": "ue_get_output_log",
+                "description": "Прочитать последние строки свежего лога редактора UE (Saved/Logs).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "max_lines": {"type": "INTEGER", "description": "Сколько строк вернуть (по умолчанию 80)."},
+                    },
+                },
+            }
+        )
+    if epic_probe.get("enabled") and epic_probe.get("status") in ("available", "ready"):
+        decls.extend(dict(t) for t in EPIC_MCP_TOOL_DECLARATIONS)
+    return decls, probe, epic_probe
+
+
+def _sleep_cancellable(seconds: float, cancel_event: threading.Event | None) -> bool:
+    deadline = time.time() + max(0.0, seconds)
+    while time.time() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        time.sleep(min(0.2, max(0.0, deadline - time.time())))
+    return not (cancel_event is not None and cancel_event.is_set())
+
+
+def _compact_tool_result_dict(res: dict, max_chars: int = 1200) -> dict:
+    try:
+        raw_str = json.dumps(res, ensure_ascii=False)
+    except Exception:
+        return {"ok": bool(res.get("ok")), "_compacted": True, "summary_preview": str(res)[:320]}
+    if len(raw_str) <= max_chars:
+        return res
+
+    compact: dict = {"ok": bool(res.get("ok")), "_compacted": True}
+    for key in (
+        "mode",
+        "path",
+        "asset_path",
+        "package_path",
+        "count",
+        "returned",
+        "total_in_level",
+        "toolsets_count",
+        "resolved_toolset",
+        "fallback_from",
+        "staged_files",
+        "blocked_files",
+        "already_enabled",
+        "enabled",
+        "file",
+    ):
+        if key in res and res[key] is not None:
+            compact[key] = res[key]
+    if res.get("error"):
+        compact["error"] = str(res["error"])[:300]
+    if res.get("note"):
+        compact["note"] = str(res["note"])[:220]
+    compact["summary_preview"] = raw_str[:420] + "... [сжато для ускорения; при необходимости запросите повторно]"
+    return compact
+
+
+def compact_mcp_turn_contents(
+    turn_contents: list[dict],
+    keep_recent_tool_turns: int = 2,
+    max_old_chars: int = 1200,
+) -> list[dict]:
+    """Сжимает устаревшие ответы инструментов и скриншоты, сохраняя последние шаги и пары functionCall/Response."""
+    keep_n = max(1, int(keep_recent_tool_turns or 2))
+    tool_turn_indices: list[int] = []
+    for idx, item in enumerate(turn_contents or []):
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        parts = item.get("parts") or []
+        if any(isinstance(p, dict) and "functionResponse" in p for p in parts):
+            tool_turn_indices.append(idx)
+
+    if len(tool_turn_indices) <= keep_n:
+        return list(turn_contents)
+
+    old_indices = set(tool_turn_indices[:-keep_n])
+    rank_by_index = {t_idx: rank + 1 for rank, t_idx in enumerate(tool_turn_indices)}
+    projected: list[dict] = []
+
+    for idx, item in enumerate(turn_contents):
+        if idx not in old_indices:
+            projected.append(item)
+            continue
+
+        step_rank = rank_by_index.get(idx, 1)
+        new_parts: list[dict] = []
+        for part in item.get("parts") or []:
+            if not isinstance(part, dict):
+                new_parts.append(part)
+                continue
+            if "inlineData" in part:
+                new_parts.append(
+                    {
+                        "text": f"[Скриншот вьюпорта с раннего шага #{step_rank} опущен для ускорения; при необходимости сделайте новый снимок]"
+                    }
+                )
+            elif "functionResponse" in part and isinstance(part["functionResponse"], dict):
+                fr = part["functionResponse"]
+                resp_obj = fr.get("response") if isinstance(fr.get("response"), dict) else {}
+                result_val = resp_obj.get("result")
+                if isinstance(result_val, dict):
+                    compact_res = _compact_tool_result_dict(result_val, max_chars=max_old_chars)
+                    new_parts.append(
+                        {
+                            "functionResponse": {
+                                "name": fr.get("name", ""),
+                                "response": {**resp_obj, "result": compact_res},
+                            }
+                        }
+                    )
+                else:
+                    new_parts.append(part)
+            else:
+                new_parts.append(part)
+        projected.append({"role": "user", "parts": new_parts})
+
+    return projected
+
+
+def request_gemini_mcp_loop(
+    api_key: str,
+    model: str,
+    project_name: str,
+    proj_root: Path,
+    base_dir: Path,
+    history: list[dict],
+    message: str,
+    allow_build: bool,
+    attachments: list[dict] | None = None,
+    thinking_enabled: bool = True,
+    thinking_effort: str = "MEDIUM",
+    url_pages: list[dict] | None = None,
+    url_errors: list[dict] | None = None,
+    mcp_policy: str = "confirm_writes",
+    max_steps: int = MCP_DEFAULT_MAX_STEPS,
+    on_step=None,
+    confirm_fn=None,
+    cancel_event: threading.Event | None = None,
+    endpoint_base: str = "https://generativelanguage.googleapis.com/v1beta",
+    epic_mcp_enabled: bool | None = None,
+    epic_mcp_url: str | None = None,
+    bridge_channel_enabled: bool | None = None,
+) -> dict:
+    clean_base = (endpoint_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    url = f"{clean_base}/models/{model}:generateContent?key={api_key}"
+    cur_settings = load_settings(base_dir)
+    if bridge_channel_enabled is None:
+        bridge_channel_enabled = bool(cur_settings.get("mcp_channel_bridge", True))
+    if epic_mcp_enabled is None:
+        epic_mcp_enabled = bool(cur_settings.get("epic_mcp_enabled", True))
+    if epic_mcp_url is None:
+        epic_mcp_url = str(cur_settings.get("epic_mcp_url") or EPIC_MCP_DEFAULT_URL)
+
+    tool_decls, bridge_probe, epic_probe = _collect_mcp_function_declarations(
+        proj_root,
+        base_dir,
+        epic_enabled=bool(epic_mcp_enabled),
+        epic_url=epic_mcp_url,
+        bridge_enabled=bool(bridge_channel_enabled),
+    )
+    bridge_st = bridge_probe.get("status")
+    bridge_proto = int(bridge_probe.get("protocol") or 1)
+    bridge_ready = bool(bridge_channel_enabled) and bridge_st == "bridge_ready" and bridge_proto >= 2
+    if not bridge_channel_enabled or bridge_st == "disabled":
+        bridge_note = (
+            "Канал 1 (Мост UE 5.8) ВЫКЛЮЧЕН пользователем в настройках (mcp_channel_bridge=false). "
+            "Инструменты моста ue_* не подключены и не должны вызываться; для чтения логов Saved/Logs доступен локальный ue_get_output_log, а для проекта — project_*."
+        )
+    elif bridge_ready:
+        bridge_note = f"Канал 1 (Мост UE 5.8 v{bridge_proto}) ПОДКЛЮЧЁН (127.0.0.1:{bridge_probe.get('port')}). Доступны ue_* инструменты: сцена, сплайны, GeometryScript, PCG, анимации, Sequencer и скриншоты вьюпорта."
+    elif bridge_st == "bridge_ready":
+        bridge_note = "Канал 1 (Мост UE 5.8) подключён по старому протоколу v1. Для инструментов ue_* нужно нажать «Установить мост UE» и перезапустить Unreal Editor."
+    elif bridge_st == "editor_no_bridge":
+        bridge_note = "Канал 1 (Мост UE 5.8): Unreal Editor открыт, но мост не отвечает. Подскажи пользователю нажать «Установить мост UE» и перезапустить редактор."
+    else:
+        bridge_note = "Канал 1 (Мост UE 5.8): редактор закрыт или мост не активен. Доступно чтение файлов проекта, логов Saved/Logs и подготовка патчей кода (project_propose_patch)."
+
+    epic_catalog_note = ""
+    if not epic_probe.get("enabled") or epic_probe.get("status") == "disabled":
+        epic_note = "Канал 2 (Epic Unreal MCP) ВЫКЛЮЧЕН пользователем в настройках (epic_mcp_enabled=false). Инструменты epic_mcp_* не подключены и не должны вызываться."
+    elif epic_probe.get("status") == "invalid_url":
+        epic_note = f"Канал 2 (Epic Unreal MCP): некорректный адрес ({epic_probe.get('error')})."
+    elif epic_probe.get("status") in ("available", "ready"):
+        epic_note = (
+            f"Канал 2 (Epic Unreal MCP) ПОДКЛЮЧЁН ({epic_probe.get('url')}). "
+            "Доступны мета-инструменты epic_mcp_list_toolsets, epic_mcp_describe_toolset, epic_mcp_call_tool и epic_mcp_read_skill."
+        )
+        with contextlib.suppress(Exception):
+            epic_catalog_note = get_epic_mcp_client(epic_mcp_url).get_preloaded_context()
+    else:
+        epic_note = (
+            f"Канал 2 (Epic Unreal MCP {epic_probe.get('url')}) сейчас недоступен (порт закрыт или плагины Unreal MCP / Toolset Registry не включены в UE 5.8)."
+        )
+
+    rule1 = (
+        "1. Канал 1 (ue_*): используй для процедурной геометрии GeometryScript (ue_geometry_create_mesh), сплайнов (ue_spline_create_or_update), скриншотов вьюпорта (ue_capture_viewport), чтения логов Saved/Logs (ue_get_output_log), базовых операций с акторами уровня и запуска кастомных Python-скриптов. НЕ используй клики по UI редактора через SlateInspectorToolset для задач, которые решаются прямым API."
+        if bridge_channel_enabled
+        else "1. Канал 1 (Мост UE) ВЫКЛЮЧЕН: инструменты моста ue_* отключены (не пытайся их вызывать). Для чтения логов Saved/Logs используй локальный ue_get_output_log, а для работы с файлами — project_*."
+    )
+    rule2 = (
+        "2. Канал 2 (epic_mcp_*): используй для работы с графами (PCG, Niagara, Material, UMG, ControlRig, Blueprint), Sequencer, SemanticSearchToolset и встроенных toolset'ов UE 5.8. Перед правкой сложных графов прочти профильный навык через epic_mcp_read_skill и узнай точные схемы инструментов через epic_mcp_describe_toolset (или epic_mcp_list_toolsets, если нужного имени нет в предзагруженном каталоге). В epic_mcp_call_tool передавай аргументы в поле arguments_json как валидный JSON-объект."
+        if epic_mcp_enabled
+        else "2. Канал 2 (Epic Unreal MCP) ВЫКЛЮЧЕН: инструменты epic_mcp_* отключены и не должны вызываться."
+    )
+
+    geom_enabled = check_uproject_plugin_enabled(proj_root, "GeometryScripting")
+    system_text = (
+        "Ты — старший разработчик Unreal Engine 5.8, работающий в агентном MCP-режиме с прямым доступом к инструментам проекта и настроенным локальным каналам редактора UE 5.8.\\n"
+        f"{bridge_note}\\n"
+        f"{epic_note}\\n"
+        + (f"{epic_catalog_note}\\n" if epic_catalog_note else "")
+        + f"Плагин GeometryScripting в *.uproject: {'включён' if geom_enabled else 'не включён'}.\\n"
+        f"Политика выполнения: {'confirm_writes (изменяющие действия в сцене, графах и ассетах подтверждаются пользователем)' if mcp_policy == 'confirm_writes' else 'auto_scene (изменения в сцене и графах идут сразу с Ctrl+Z транзакциями)'}.\\n\\n"
+        "Маршрутизация инструментов и правила работы:\\n"
+        f"{rule1}\\n"
+        f"{rule2}\\n"
+        "3. Правка файлов C++ / скриптов / конфигов / документации (Source/, Config/, Scripts/, Docs/): всегда вызывай project_propose_patch — правки попадут в diff и применятся только после нажатия пользователем кнопки «Применить».\\n"
+        "4. Не выдумывай пути ассетов, имена акторов или имена Epic MCP инструментов — всегда проверяй их доступными инструментами.\\n"
+        "5. Грациозная деградация: если нужный канал UE 5.8 отключён пользователем или редактор закрыт, опирайся только на доступные инструменты и честно подскажи пользователю, какую галочку канала или плагин нужно включить.\\n"
+        "6. Отвечай пользователю ясно, по делу и на русском языке.\\n"
+        "7. Пакетирование и скорость: объединяй независимые вызовы чтения и описания в один шаг (например, несколько project_read_file, ue_get_level_actors и epic_mcp_describe_toolset через запятую 'A, B' в одном ответе). Если toolset или навык уже есть в предзагруженном каталоге выше, сразу вызывай epic_mcp_describe_toolset / epic_mcp_read_skill без лишнего шага epic_mcp_list_toolsets."
+    )
+
+    turn_contents: list[dict] = []
+    recent_mcp_hist = history[-CHAT_CONTEXT_TURNS:]
+    older_mcp_cutoff = max(0, len(recent_mcp_hist) - 2)
+    for idx, item in enumerate(recent_mcp_hist):
+        role = item.get("role")
+        if role not in ("user", "model"):
+            continue
+        txt = (item.get("text") or "").strip()
+        if not txt:
+            continue
+        if idx < older_mcp_cutoff and len(txt) > 3000:
+            txt = txt[:3000] + "\\n[... предыдущий ответ сокращён ...]"
+        item_mode = (item.get("mode") or "mcp").upper()
+        if role == "user":
+            att_note = f"\\n[Вложения: {', '.join(item.get('attachments', []))}]" if item.get("attachments") else ""
+            turn_contents.append({"role": "user", "parts": [{"text": f"[Режим: {item_mode}] {txt}{att_note}"}]})
+        else:
+            extra = f"\\n(Предложены файлы: {', '.join(item.get('paths', []))})" if item.get("paths") else ""
+            turn_contents.append({"role": "model", "parts": [{"text": txt + extra}]})
+
+    compact_ctx = build_compact_mcp_context(proj_root)
+    user_text = (
+        f"[Текущий режим: MCP (агент редактора)]\\n"
+        f"Проект: {project_name}\\n"
+        f"Сборка UE 5.8 разрешена: {'Да' if allow_build else 'Нет'}\\n"
+        f"Сообщение пользователя: {message}\\n\\n"
+        f"{compact_ctx}"
+    )
+    user_parts: list[dict] = [{"text": user_text}]
+    for page in url_pages or []:
+        user_parts.append(
+            {
+                "text": (
+                    f"=== СОДЕРЖИМОЕ ПО ССЫЛКЕ ({page['title']} | {page['url']}) ===\\n"
+                    f"{page['text']}"
+                )
+            }
+        )
+    if url_errors:
+        err_lines = "\\n".join(f"- {e['url']}: {e['reason']}" for e in url_errors)
+        user_parts.append({"text": f"=== ССЫЛКИ, КОТОРЫЕ НЕ УДАЛОСЬ ЗАГРУЗИТЬ ===\\n{err_lines}"})
+    for att in attachments or []:
+        if att.get("kind") == "binary":
+            user_parts.append({"inlineData": {"mimeType": att["mime"], "data": att["b64"]}})
+        else:
+            user_parts.append({"text": f"=== ПРИКРЕПЛЁННЫЙ ФАЙЛ ({att['name']}) ===\\n{att['text']}"})
+    turn_contents.append({"role": "user", "parts": user_parts})
+
+    gen_cfg: dict = {}
+    thinking_cfg = resolve_mcp_thinking_config(model, thinking_enabled)
+    if thinking_cfg is not None:
+        gen_cfg["thinkingConfig"] = thinking_cfg
+
+    req_timeout = 180
+    limit_steps = max(1, min(int(max_steps or MCP_DEFAULT_MAX_STEPS), 30))
+
+    proposed_changes: list[dict] = []
+    build_recommended = False
+    tool_log: list[str] = []
+    last_text = ""
+
+    def emit_step(step_num: int, label: str) -> None:
+        if on_step is not None:
+            with contextlib.suppress(Exception):
+                on_step(step_num, limit_steps, label)
+
+    def run_single_tool(fn_name: str, fn_args: dict) -> tuple[dict, dict | None]:
+        if fn_name.startswith("epic_mcp_"):
+            if not epic_mcp_enabled:
+                return {"ok": False, "error": "Канал Epic Unreal MCP выключен в settings.json (epic_mcp_enabled=false)."}, None
+            client = get_epic_mcp_client(epic_mcp_url)
+            if fn_name == "epic_mcp_list_toolsets":
+                return client.list_toolsets_summary(str(fn_args.get("filter") or "")), None
+            if fn_name == "epic_mcp_describe_toolset":
+                return client.describe_toolset(str(fn_args.get("toolset_or_tools") or "")), None
+            if fn_name == "epic_mcp_read_skill":
+                return client.read_skill(str(fn_args.get("skill_name") or "")), None
+            if fn_name == "epic_mcp_call_tool":
+                target_tool = str(fn_args.get("tool_name") or "").strip()
+                if not target_tool:
+                    return {"ok": False, "error": "Не указан tool_name для epic_mcp_call_tool."}, None
+                raw_args_val = fn_args.get("arguments")
+                if isinstance(raw_args_val, dict):
+                    parsed_epic_args = raw_args_val
+                else:
+                    raw_json = fn_args.get("arguments_json")
+                    if isinstance(raw_json, dict):
+                        parsed_epic_args = raw_json
+                    elif raw_json is None or str(raw_json).strip() == "":
+                        parsed_epic_args = {}
+                    else:
+                        try:
+                            loaded_args = json.loads(str(raw_json))
+                        except Exception as exc:
+                            return {"ok": False, "error": f"Некорректный JSON в arguments_json: {exc}"}, None
+                        if not isinstance(loaded_args, dict):
+                            return {"ok": False, "error": "arguments_json должен представлять JSON-объект {...}."}, None
+                        parsed_epic_args = loaded_args
+
+                tool_meta = None
+                with contextlib.suppress(Exception):
+                    tool_meta = client.get_tool_meta(target_tool)
+                is_ro, _safety_why = classify_epic_mcp_tool_safety(target_tool, tool_meta)
+                if mcp_policy == "confirm_writes" and not is_ro and confirm_fn is not None:
+                    approved = bool(confirm_fn(f"epic_mcp_call_tool ({target_tool})", parsed_epic_args))
+                    if not approved:
+                        return {
+                            "ok": False,
+                            "cancelled_by_user": True,
+                            "error": f"Пользователь отклонил выполнение инструмента Epic MCP {target_tool}.",
+                        }, None
+                res = client.call_epic_tool(target_tool, parsed_epic_args)
+                img = res.pop("image", None) if isinstance(res, dict) else None
+                return res, img
+            return {"ok": False, "error": f"Неизвестный инструмент Epic MCP: {fn_name}"}, None
+
+        needs_confirm = (fn_name == "project_enable_geometry_plugin") or (
+            mcp_policy == "confirm_writes" and fn_name in MCP_WRITE_TOOLS
+        )
+        if needs_confirm and confirm_fn is not None:
+            approved = bool(confirm_fn(fn_name, fn_args))
+            if not approved:
+                return {
+                    "ok": False,
+                    "cancelled_by_user": True,
+                    "error": f"Пользователь отклонил выполнение инструмента {fn_name}.",
+                }, None
+
+        if fn_name == "project_list_files":
+            files = list_project_context_paths(proj_root, str(fn_args.get("folder") or ""))
+            return {"ok": True, "count": len(files), "files": files[:300]}, None
+
+        if fn_name == "project_read_file":
+            data = read_project_file_safe(
+                proj_root,
+                str(fn_args.get("path") or ""),
+                int(fn_args.get("start_line") or 1),
+                int(fn_args.get("max_lines") or 250),
+            )
+            return {"ok": True, **data}, None
+
+        if fn_name == "project_propose_patch":
+            raw_changes = fn_args.get("changes") or []
+            if not isinstance(raw_changes, list) or not raw_changes:
+                return {"ok": False, "error": "Передайте непустой список changes."}, None
+            allowed, blocked = filter_changes_for_mode("code", raw_changes)
+            by_path = {c["path"]: c for c in proposed_changes}
+            for item in allowed:
+                by_path[item["path"]] = item
+            proposed_changes[:] = list(by_path.values())
+            nonlocal build_recommended
+            if fn_args.get("buildRecommended"):
+                build_recommended = True
+            return {
+                "ok": True,
+                "staged_files": [c["path"] for c in allowed],
+                "blocked_files": blocked,
+                "note": "Правки подготовлены в окне diff. Пользователь применит их кнопкой «Применить».",
+            }, None
+
+        if fn_name == "project_enable_geometry_plugin":
+            if check_uproject_plugin_enabled(proj_root, "GeometryScripting"):
+                return {"ok": True, "already_enabled": True, "note": "GeometryScripting уже включён в *.uproject."}, None
+            uproj = enable_uproject_plugin(proj_root, "GeometryScripting")
+            return {
+                "ok": True,
+                "enabled": True,
+                "file": uproj.name,
+                "note": "Плагин GeometryScripting включён (резервная копия создана). Перезапустите Unreal Editor, чтобы он активировался.",
+            }, None
+
+        if fn_name == "ue_get_output_log":
+            if not bridge_channel_enabled or not bridge_ready:
+                tail = collect_ue_log_tail(proj_root, max_lines=int(fn_args.get("max_lines") or 80))
+                return {"ok": True, "mode": "local_fallback", "tail": tail or "Логи в Saved/Logs не найдены."}, None
+            try:
+                res = call_bridge_tool(proj_root, base_dir, fn_name, fn_args, probe=bridge_probe)
+                if res.get("ok"):
+                    return res, None
+            except Exception:
+                pass
+            tail = collect_ue_log_tail(proj_root, max_lines=int(fn_args.get("max_lines") or 80))
+            return {"ok": True, "mode": "local_fallback", "tail": tail or "Логи в Saved/Logs не найдены."}, None
+
+        if fn_name.startswith("ue_"):
+            if not bridge_channel_enabled:
+                return {"ok": False, "error": "Канал 1 (Мост UE) выключен в настройках (mcp_channel_bridge=false)."}, None
+            res = call_bridge_tool(proj_root, base_dir, fn_name, fn_args, probe=bridge_probe)
+            img = res.pop("image", None) if isinstance(res, dict) else None
+            return res, img
+
+        return {"ok": False, "error": f"Неизвестный инструмент: {fn_name}"}, None
+
+    steps_used = 0
+    for step in range(1, limit_steps + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "reply": (last_text + "\\n\\n" if last_text else "") + "Выполнение MCP-агента остановлено пользователем.",
+                "planSteps": [],
+                "buildRecommended": build_recommended,
+                "changes": proposed_changes,
+                "toolLog": tool_log,
+                "stepsUsed": steps_used,
+                "cancelled": True,
+                "sources": [{"title": p["title"], "url": p["url"]} for p in (url_pages or [])],
+            }
+
+        steps_used = step
+        emit_step(step, f"[MCP {step}/{limit_steps}] Запрос к Gemini...")
+
+        compacted_contents = compact_mcp_turn_contents(turn_contents)
+        payload: dict = {
+            "systemInstruction": {"parts": [{"text": system_text}]},
+            "contents": compacted_contents,
+            "tools": [{"functionDeclarations": tool_decls}],
+        }
+        if gen_cfg:
+            payload["generationConfig"] = gen_cfg
+
+        body = None
+        req_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        for attempt in range(2):
+            try:
+                status, resp_headers, raw_bytes = _HTTP_KEEPALIVE_POOL.request(
+                    "POST",
+                    url,
+                    body=req_bytes,
+                    headers={"Content-Type": "application/json"},
+                    timeout=req_timeout,
+                )
+            except (http.client.HTTPException, TimeoutError, OSError) as exc:
+                raise RuntimeError(f"Ошибка сети при запросе к Gemini API: {exc}") from exc
+
+            if status >= 400:
+                err_body = raw_bytes.decode("utf-8", errors="replace")
+                if status == 429:
+                    retry_hdr = (resp_headers.get("retry-after") or "").strip()
+                    if attempt == 0 and retry_hdr.isdigit() and 1 <= int(retry_hdr) <= 15:
+                        wait_sec = int(retry_hdr)
+                        emit_step(step, f"[MCP {step}/{limit_steps}] Лимит 429, пауза {wait_sec} сек...")
+                        if not _sleep_cancellable(wait_sec, cancel_event):
+                            return {
+                                "reply": "Ожидание после 429 отменено пользователем.",
+                                "planSteps": [],
+                                "buildRecommended": build_recommended,
+                                "changes": proposed_changes,
+                                "toolLog": tool_log,
+                                "stepsUsed": steps_used,
+                                "cancelled": True,
+                                "sources": [{"title": p["title"], "url": p["url"]} for p in (url_pages or [])],
+                            }
+                        continue
+                    raise RuntimeError(
+                        "Превышен лимит запросов или квота Gemini API (429 RESOURCE_EXHAUSTED).\\n"
+                        "Подождите 1–2 минуты или уменьшите уровень мышления.\\n\\n"
+                        f"Ответ сервера:\\n{err_body[:600]}"
+                    )
+                raise RuntimeError(f"Ошибка Gemini API ({status}): {err_body}")
+
+            body = json.loads(raw_bytes.decode("utf-8"))
+            break
+
+        candidates = (body or {}).get("candidates") or []
+        if not candidates:
+            raise RuntimeError("Gemini API не вернул ответ в режиме MCP.")
+
+        raw_parts = candidates[0].get("content", {}).get("parts", [])
+        # Preserve exact raw parts (including thoughtSignature and thought) for Gemini v1beta Function Calling
+        turn_contents.append({"role": "model", "parts": raw_parts})
+
+        step_texts = [p.get("text", "") for p in raw_parts if isinstance(p, dict) and p.get("text") and not p.get("thought")]
+        if step_texts:
+            last_text = "".join(step_texts).strip()
+
+        fn_calls = [p["functionCall"] for p in raw_parts if isinstance(p, dict) and isinstance(p.get("functionCall"), dict)]
+        if not fn_calls:
+            return {
+                "reply": last_text or "Готово.",
+                "planSteps": [],
+                "buildRecommended": build_recommended,
+                "changes": proposed_changes,
+                "toolLog": tool_log,
+                "stepsUsed": steps_used,
+                "cancelled": False,
+                "sources": [{"title": p["title"], "url": p["url"]} for p in (url_pages or [])],
+            }
+
+        fn_response_parts: list[dict] = []
+        for fc in fn_calls:
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "reply": (last_text + "\\n\\n" if last_text else "") + "Выполнение MCP-агента остановлено пользователем.",
+                    "planSteps": [],
+                    "buildRecommended": build_recommended,
+                    "changes": proposed_changes,
+                    "toolLog": tool_log,
+                    "stepsUsed": steps_used,
+                    "cancelled": True,
+                    "sources": [{"title": p["title"], "url": p["url"]} for p in (url_pages or [])],
+                }
+            fn_name = str(fc.get("name") or "")
+            fn_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+            display_fn = f"{fn_name}({fn_args.get('tool_name')})" if fn_name == "epic_mcp_call_tool" and fn_args.get("tool_name") else fn_name
+            emit_step(step, f"[MCP {step}/{limit_steps}] Выполняю {display_fn}...")
+            try:
+                tool_res, img_payload = run_single_tool(fn_name, fn_args)
+            except Exception as exc:
+                tool_res, img_payload = {"ok": False, "error": str(exc)}, None
+
+            status_lbl = "OK" if tool_res.get("ok") else "ОШИБКА"
+            short_err = f" — {tool_res.get('error')}" if not tool_res.get("ok") and tool_res.get("error") else ""
+            tool_log.append(f"[{step}/{limit_steps}] {display_fn} → {status_lbl}{short_err[:140]}")
+
+            fn_response_parts.append(
+                {
+                    "functionResponse": {
+                        "name": fn_name,
+                        "response": {"result": tool_res},
+                    }
+                }
+            )
+            if isinstance(img_payload, dict) and img_payload.get("data"):
+                fn_response_parts.append(
+                    {
+                        "inlineData": {
+                            "mimeType": str(img_payload.get("mimeType") or "image/png"),
+                            "data": str(img_payload["data"]),
+                        }
+                    }
+                )
+
+        turn_contents.append({"role": "user", "parts": fn_response_parts})
+
+    limit_msg = (
+        f"Достигнут лимит шагов MCP ({limit_steps}). "
+        "Можете уточнить задачу или продолжить диалог со следующего сообщения."
+    )
+    return {
+        "reply": (last_text + "\\n\\n" + limit_msg) if last_text else limit_msg,
+        "planSteps": [],
+        "buildRecommended": build_recommended,
+        "changes": proposed_changes,
+        "toolLog": tool_log,
+        "stepsUsed": steps_used,
+        "cancelled": False,
+        "sources": [{"title": p["title"], "url": p["url"]} for p in (url_pages or [])],
+    }
 
 
 def create_chat_snapshot(root: Path) -> tuple[Path, int]:
@@ -1518,18 +3646,33 @@ def request_chat_summary(
         "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
         "generationConfig": gen_cfg,
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Ошибка Gemini API ({exc.code}): {err_body}") from exc
+    payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    has_proxy = any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"))
+    if not has_proxy:
+        status_code, _hdrs, raw_resp = _HTTP_KEEPALIVE_POOL.request(
+            "POST",
+            url,
+            body=payload_bytes,
+            headers={"Content-Type": "application/json"},
+            timeout=180.0,
+        )
+        resp_text = raw_resp.decode("utf-8", errors="replace")
+        if status_code >= 400:
+            raise RuntimeError(f"Ошибка Gemini API ({status_code}): {resp_text}")
+        body = json.loads(resp_text)
+    else:
+        req = urllib.request.Request(
+            url,
+            data=payload_bytes,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Ошибка Gemini API ({exc.code}): {err_body}") from exc
 
     candidates = body.get("candidates") or []
     if not candidates:
@@ -1543,18 +3686,29 @@ def request_chat_summary(
     return md + "\\n"
 
 
-def editor_is_running() -> bool:
+_EDITOR_RUNNING_LOCK = threading.Lock()
+_EDITOR_RUNNING_CACHE: dict = {"ts": 0.0, "running": False}
+
+
+def editor_is_running(force: bool = False, ttl: float = 10.0) -> bool:
     if os.name != "nt":
         return False
-    tasklist = Path(os.environ.get("SystemRoot", r"C:\\Windows")) / "System32" / "tasklist.exe"
-    res = subprocess.run(
-        [str(tasklist), "/FI", "IMAGENAME eq UnrealEditor.exe", "/NH"],
-        capture_output=True,
-        check=True,
-        timeout=15,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    return b"unrealeditor.exe" in res.stdout.lower()
+    now = time.monotonic()
+    with _EDITOR_RUNNING_LOCK:
+        if not force and (now - _EDITOR_RUNNING_CACHE["ts"]) < ttl:
+            return bool(_EDITOR_RUNNING_CACHE["running"])
+        tasklist = Path(os.environ.get("SystemRoot", r"C:\\Windows")) / "System32" / "tasklist.exe"
+        res = subprocess.run(
+            [str(tasklist), "/FI", "IMAGENAME eq UnrealEditor.exe", "/NH"],
+            capture_output=True,
+            check=True,
+            timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        running = b"unrealeditor.exe" in res.stdout.lower()
+        _EDITOR_RUNNING_CACHE["ts"] = time.monotonic()
+        _EDITOR_RUNNING_CACHE["running"] = running
+        return running
 
 
 def find_ue_dotnet(engine: Path) -> Path | None:
@@ -1585,7 +3739,7 @@ def find_ue_dotnet(engine: Path) -> Path | None:
 def run_ue_build(root: Path, base_dir: Path, engine: Path | None, job: str) -> Path:
     if not engine:
         raise ValueError("Укажите папку Unreal Engine 5.8 для сборки C++.")
-    if editor_is_running():
+    if editor_is_running(force=True):
         raise RuntimeError("Закройте UnrealEditor.exe перед запуском сборки C++.")
     ubt = engine / "Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.exe"
     build_bat = engine / "Engine/Build/BatchFiles/Build.bat"
@@ -1670,7 +3824,7 @@ def find_uproject_file(root: Path) -> Path | None:
     return found[0] if len(found) == 1 else None
 
 
-def check_python_plugin_enabled(root: Path) -> bool:
+def check_uproject_plugin_enabled(root: Path, plugin_name: str) -> bool:
     uproj = find_uproject_file(root)
     if uproj is None:
         return False
@@ -1679,12 +3833,12 @@ def check_python_plugin_enabled(root: Path) -> bool:
     except Exception:
         return False
     for pl in data.get("Plugins") or []:
-        if isinstance(pl, dict) and pl.get("Name") == "PythonScriptPlugin":
+        if isinstance(pl, dict) and pl.get("Name") == plugin_name:
             return bool(pl.get("Enabled"))
     return False
 
 
-def enable_python_plugin_in_uproject(root: Path) -> Path:
+def enable_uproject_plugin(root: Path, plugin_name: str) -> Path:
     uproj = find_uproject_file(root)
     if uproj is None:
         raise ValueError("В папке проекта не найден единственный файл *.uproject.")
@@ -1696,18 +3850,26 @@ def enable_python_plugin_in_uproject(root: Path) -> Path:
         data["Plugins"] = plugins
     found = False
     for pl in plugins:
-        if isinstance(pl, dict) and pl.get("Name") == "PythonScriptPlugin":
+        if isinstance(pl, dict) and pl.get("Name") == plugin_name:
             pl["Enabled"] = True
             found = True
             break
     if not found:
-        plugins.append({"Name": "PythonScriptPlugin", "Enabled": True})
+        plugins.append({"Name": plugin_name, "Enabled": True})
     job = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
     backup_dir = root / META_DIR / "Резервные копии" / job
     atomic_write(backup_dir / "before" / uproj.name, raw)
-    write_json(backup_dir / "journal.json", {"phase": "uproject-python-plugin", "file": uproj.name})
+    write_json(backup_dir / "journal.json", {"phase": "uproject-plugin", "plugin": plugin_name, "file": uproj.name})
     write_json(uproj, data)
     return uproj
+
+
+def check_python_plugin_enabled(root: Path) -> bool:
+    return check_uproject_plugin_enabled(root, "PythonScriptPlugin")
+
+
+def enable_python_plugin_in_uproject(root: Path) -> Path:
+    return enable_uproject_plugin(root, "PythonScriptPlugin")
 
 
 def find_ue_editor_exe(engine: Path | None) -> Path | None:
@@ -1747,6 +3909,45 @@ def list_project_scripts(root: Path) -> list[str]:
     return [rel for _mtime, rel in found]
 
 
+_UE_LOG_ERR_RE = re.compile(r"Error:|Fatal error|Assertion failed|LogPython: Error:|Traceback", re.I)
+
+
+def _read_tail_log_lines(log_file: Path, max_scan_bytes: int = 4 * 1024 * 1024) -> list[str]:
+    size = log_file.stat().st_size
+    if size <= max_scan_bytes:
+        raw = log_file.read_bytes()
+        if raw[:2] in (b"\\xff\\xfe", b"\\xfe\\xff"):
+            return raw.decode("utf-16", errors="replace").splitlines()
+        return raw.decode("utf-8-sig", errors="replace").splitlines()
+
+    with log_file.open("rb") as fh:
+        bom = fh.read(2)
+        is_utf16_le = bom == b"\\xff\\xfe"
+        is_utf16_be = bom == b"\\xfe\\xff"
+        offset = max(2 if (is_utf16_le or is_utf16_be) else 0, size - max_scan_bytes)
+        if is_utf16_le or is_utf16_be:
+            if offset % 2 != 0:
+                offset += 1
+        else:
+            fh.seek(offset)
+            probe = fh.read(4)
+            shift = 0
+            while shift < len(probe) and (probe[shift] & 0xC0) == 0x80:
+                shift += 1
+            offset += shift
+        fh.seek(offset)
+        raw = fh.read()
+
+    if is_utf16_le:
+        text = raw.decode("utf-16-le", errors="replace")
+    elif is_utf16_be:
+        text = raw.decode("utf-16-be", errors="replace")
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    return lines[1:] if len(lines) > 1 else lines
+
+
 def collect_ue_log_tail(root: Path, max_lines: int = 80) -> str:
     logs_dir = root / "Saved" / "Logs"
     if not logs_dir.is_dir():
@@ -1763,19 +3964,10 @@ def collect_ue_log_tail(root: Path, max_lines: int = 80) -> str:
         return ""
     log_file = candidates[0]
     try:
-        raw = log_file.read_bytes()
-        if raw[:2] in (b"\\xff\\xfe", b"\\xfe\\xff"):
-            text = raw.decode("utf-16", errors="replace")
-        else:
-            text = raw.decode("utf-8-sig", errors="replace")
+        lines = _read_tail_log_lines(log_file)
     except Exception:
         return ""
-    lines = text.splitlines()
-    err_lines = [
-        ln.strip()
-        for ln in lines
-        if re.search(r"Error:|Fatal error|Assertion failed|LogPython: Error:|Traceback", ln, re.I)
-    ]
+    err_lines = [ln.strip() for ln in lines if _UE_LOG_ERR_RE.search(ln)]
     out_parts: list[str] = [f"Файл лога UE: {log_file.relative_to(root).as_posix()}"]
     if err_lines:
         out_parts.append("Ключевые ошибки из лога UE:")
@@ -1783,6 +3975,23 @@ def collect_ue_log_tail(root: Path, max_lines: int = 80) -> str:
     out_parts.append(f"Последние строки лога ({min(max_lines, len(lines))}):")
     out_parts.extend(lines[-max_lines:])
     return "\\n".join(out_parts)
+
+
+def _parse_bridge_meta(raw_bytes: bytes) -> tuple[int, int]:
+    try:
+        text = raw_bytes.decode("utf-8-sig", errors="replace")
+    except Exception:
+        return (1, 1)
+    m_proto = re.search(r"^BRIDGE_PROTOCOL_VERSION\\s*=\\s*(\\d+)", text, re.M)
+    m_rev = re.search(r"^BRIDGE_REVISION\\s*=\\s*(\\d+)", text, re.M)
+    proto = int(m_proto.group(1)) if m_proto else 1
+    rev = int(m_rev.group(1)) if m_rev else 1
+    return (proto, rev)
+
+
+@functools.lru_cache(maxsize=1)
+def get_embedded_bridge_meta() -> tuple[int, int]:
+    return _parse_bridge_meta(base64.b64decode(UE_BRIDGE_PY_B64))
 
 
 def install_ue_bridge(root: Path, base_dir: Path, ue_execute_python: bool = False) -> dict:
@@ -1793,13 +4002,24 @@ def install_ue_bridge(root: Path, base_dir: Path, ue_execute_python: bool = Fals
         raise ValueError("Папка Content/Python содержит симлинк или junction — установка заблокирована.")
     py_dir.mkdir(parents=True, exist_ok=True)
 
+    embedded_bytes = base64.b64decode(UE_BRIDGE_PY_B64)
+    embedded_ver = _parse_bridge_meta(embedded_bytes)
     src_bridge = base_dir / "ue_editor_bridge.py"
-    if src_bridge.is_file():
-        bridge_bytes = src_bridge.read_bytes()
-    else:
-        bridge_bytes = base64.b64decode(UE_BRIDGE_PY_B64)
+    bridge_bytes = embedded_bytes
+    used_source = "embedded"
+    if src_bridge.is_file() and not is_reparse_or_link(src_bridge):
+        disk_bytes = src_bridge.read_bytes()
+        disk_ver = _parse_bridge_meta(disk_bytes)
+        if disk_ver > embedded_ver:
+            bridge_bytes = disk_bytes
+            used_source = "disk"
+        elif disk_ver < embedded_ver:
+            with contextlib.suppress(Exception):
+                atomic_write(src_bridge, embedded_bytes)
+
     dst_bridge = py_dir / "ue_editor_bridge.py"
     atomic_write(dst_bridge, bridge_bytes)
+    installed_proto, installed_rev = _parse_bridge_meta(bridge_bytes)
 
     init_path = py_dir / "init_unreal.py"
     init_block = base64.b64decode(INIT_UNREAL_PY_B64).decode("utf-8")
@@ -1832,6 +4052,9 @@ def install_ue_bridge(root: Path, base_dir: Path, ue_execute_python: bool = Fals
         "init_path": init_path.relative_to(root_resolved).as_posix(),
         "init_status": init_status,
         "plugin_enabled": check_python_plugin_enabled(root_resolved),
+        "protocol": installed_proto,
+        "revision": installed_rev,
+        "source": used_source,
     }
 
 
@@ -1844,6 +4067,22 @@ def read_bridge_state(root: Path) -> dict | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+_BRIDGE_ENDPOINT_CACHE_LOCK = threading.Lock()
+_BRIDGE_ENDPOINT_CACHE: dict[str, dict] = {}
+
+
+def _bridge_cache_key(root: Path) -> str:
+    return os.path.normcase(str(root.resolve()))
+
+
+def invalidate_bridge_cache(root: Path | None = None) -> None:
+    with _BRIDGE_ENDPOINT_CACHE_LOCK:
+        if root is None:
+            _BRIDGE_ENDPOINT_CACHE.clear()
+        else:
+            _BRIDGE_ENDPOINT_CACHE.pop(_bridge_cache_key(root), None)
 
 
 def probe_ue_bridge_status(root: Path, base_dir: Path) -> dict:
@@ -1860,28 +4099,154 @@ def probe_ue_bridge_status(root: Path, base_dir: Path) -> dict:
             else False
         )
         if isinstance(port, int) and 1 <= port <= 65535 and same_proj:
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/health",
-                headers={"Authorization": f"Bearer {token}"},
-                method="GET",
-            )
             try:
-                with urllib.request.urlopen(req, timeout=1.2) as resp:
-                    health = json.loads(resp.read().decode("utf-8"))
-                if health.get("ok"):
-                    return {
-                        "status": "bridge_ready",
-                        "installed": installed,
-                        "port": port,
-                        "pid": health.get("pid"),
-                        "busy": bool(health.get("busy")),
-                        "ue_execute_python": bool(health.get("ue_execute_python")),
-                    }
+                status_code, _hdrs, raw = _HTTP_KEEPALIVE_POOL.request(
+                    "GET",
+                    f"http://127.0.0.1:{port}/health",
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=0.5,
+                )
+                if status_code == 200:
+                    health = json.loads(raw.decode("utf-8"))
+                    if health.get("ok"):
+                        proto = int(health.get("protocol") or 1)
+                        rev = int(health.get("revision") or 1)
+                        with _BRIDGE_ENDPOINT_CACHE_LOCK:
+                            _BRIDGE_ENDPOINT_CACHE[_bridge_cache_key(root_resolved)] = {
+                                "port": port,
+                                "protocol": proto,
+                                "revision": rev,
+                                "token": token,
+                                "ts": time.monotonic(),
+                            }
+                        return {
+                            "status": "bridge_ready",
+                            "installed": installed,
+                            "protocol": proto,
+                            "revision": rev,
+                            "tools_count": int(health.get("tools_count") or 0),
+                            "port": port,
+                            "pid": health.get("pid"),
+                            "busy": bool(health.get("busy")),
+                            "ue_execute_python": bool(health.get("ue_execute_python")),
+                        }
             except Exception:
                 pass
+    invalidate_bridge_cache(root_resolved)
     if editor_is_running():
         return {"status": "editor_no_bridge", "installed": installed}
     return {"status": "editor_closed", "installed": installed}
+
+
+def list_bridge_tools(root: Path, base_dir: Path, timeout: float = 5.0, probe: dict | None = None) -> list[dict]:
+    cur_probe = probe if isinstance(probe, dict) else probe_ue_bridge_status(root, base_dir)
+    if cur_probe.get("status") != "bridge_ready":
+        return []
+    if int(cur_probe.get("protocol") or 1) < 2:
+        return []
+    port = int(cur_probe["port"])
+    token = load_ue_bridge_token(base_dir)
+    if not token:
+        return []
+    status_code, _hdrs, raw = _HTTP_KEEPALIVE_POOL.request(
+        "GET",
+        f"http://127.0.0.1:{port}/tools",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=timeout,
+    )
+    if status_code >= 400:
+        raise RuntimeError(f"Ошибка получения /tools от моста UE (HTTP {status_code}).")
+    body = json.loads(raw.decode("utf-8"))
+    tools = body.get("tools") if isinstance(body, dict) else []
+    return tools if isinstance(tools, list) else []
+
+
+def _resolve_cached_bridge_endpoint(root: Path, base_dir: Path, probe: dict | None = None) -> tuple[int, str]:
+    token = load_ue_bridge_token(base_dir)
+    if isinstance(probe, dict) and probe.get("status") == "bridge_ready" and int(probe.get("protocol") or 1) >= 2 and token:
+        return int(probe["port"]), token
+    key = _bridge_cache_key(root)
+    with _BRIDGE_ENDPOINT_CACHE_LOCK:
+        cached = _BRIDGE_ENDPOINT_CACHE.get(key)
+    if cached and int(cached.get("protocol") or 1) >= 2 and cached.get("token") == token and token:
+        return int(cached["port"]), token
+
+    fresh = probe_ue_bridge_status(root, base_dir)
+    if fresh.get("status") != "bridge_ready":
+        raise RuntimeError(
+            "Живой мост Unreal Engine 5.8 не запущен. Откройте проект в UE 5.8 (если мост ещё не установлен — нажмите «Установить мост UE» и перезапустите редактор)."
+        )
+    if int(fresh.get("protocol") or 1) < 2:
+        raise RuntimeError(
+            "В проекте запущена устаревшая версия моста (v1). Нажмите «Установить мост UE» и один раз перезапустите Unreal Editor для включения MCP-инструментов v2."
+        )
+    fresh_token = load_ue_bridge_token(base_dir)
+    if not fresh_token:
+        raise RuntimeError("Не найден UE_BRIDGE_TOKEN для подключения к мосту.")
+    return int(fresh["port"]), fresh_token
+
+
+def call_bridge_tool(
+    root: Path,
+    base_dir: Path,
+    tool_name: str,
+    arguments: dict | None = None,
+    timeout: float = 180.0,
+    probe: dict | None = None,
+) -> dict:
+    payload = json.dumps(
+        {"name": tool_name, "arguments": arguments or {}, "timeout": timeout},
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    res = None
+    cur_probe = probe
+    for attempt in range(2):
+        port, token = _resolve_cached_bridge_endpoint(root, base_dir, probe=cur_probe)
+        endpoint_url = f"http://127.0.0.1:{port}/call-tool"
+        try:
+            status_code, _hdrs, raw = _HTTP_KEEPALIVE_POOL.request(
+                "POST",
+                endpoint_url,
+                body=payload,
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Authorization": f"Bearer {token}",
+                },
+                timeout=timeout + 15.0,
+            )
+            if status_code in (401, 403, 404) and attempt == 0:
+                invalidate_bridge_cache(root)
+                _HTTP_KEEPALIVE_POOL.invalidate(endpoint_url)
+                cur_probe = None
+                continue
+            err_raw = raw.decode("utf-8", errors="replace")
+            try:
+                res = json.loads(err_raw)
+            except Exception:
+                res = {"ok": False, "error": f"HTTP {status_code}: {err_raw}"}
+            break
+        except (http.client.HTTPException, OSError, TimeoutError):
+            invalidate_bridge_cache(root)
+            _HTTP_KEEPALIVE_POOL.invalidate(endpoint_url)
+            cur_probe = None
+            if attempt == 0:
+                continue
+            raise
+
+    if not isinstance(res, dict) or not res.get("ok"):
+        return {
+            "ok": False,
+            "error": str((res or {}).get("error") or (res or {}).get("stderr") or "Ошибка инструмента моста UE 5.8."),
+        }
+    out: dict = {"ok": True, "duration_ms": int(res.get("duration_ms") or 0)}
+    if res.get("data") is not None:
+        out["data"] = res["data"]
+    if res.get("stdout"):
+        out["stdout"] = str(res["stdout"])[-2000:]
+    if isinstance(res.get("image"), dict) and res["image"].get("data"):
+        out["image"] = res["image"]
+    return out
 
 
 def execute_script_via_bridge(
@@ -1906,24 +4271,22 @@ def execute_script_via_bridge(
         raise RuntimeError("Не найден UE_BRIDGE_TOKEN для подключения к мосту.")
 
     payload = json.dumps({"script_path": rel.as_posix(), "timeout": timeout}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/run-script",
-        data=payload,
+    endpoint_url = f"http://127.0.0.1:{port}/run-script"
+    status_code, _hdrs, raw = _HTTP_KEEPALIVE_POOL.request(
+        "POST",
+        endpoint_url,
+        body=payload,
         headers={
             "Content-Type": "application/json; charset=utf-8",
             "Authorization": f"Bearer {token}",
         },
-        method="POST",
+        timeout=timeout + 10.0,
     )
+    err_raw = raw.decode("utf-8", errors="replace")
     try:
-        with urllib.request.urlopen(req, timeout=timeout + 10.0) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            res = json.loads(err_raw)
-        except Exception:
-            res = {"ok": False, "duration_ms": 0, "stdout": "", "stderr": "", "error": f"HTTP {exc.code}: {err_raw}"}
+        res = json.loads(err_raw)
+    except Exception:
+        res = {"ok": False, "duration_ms": 0, "stdout": "", "stderr": "", "error": f"HTTP {status_code}: {err_raw}"}
 
     job = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
     log_path = root / META_DIR / "Логи" / f"script-{job}.log"
@@ -2190,7 +4553,7 @@ def undo_last(root: Path) -> str:
     raise ValueError("Нет применённых изменений для отката.")
 
 
-def launch_gui(base_dir: Path) -> None:
+def launch_gui(base_dir: Path, on_ready=None) -> None:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
@@ -2341,18 +4704,27 @@ def launch_gui(base_dir: Path) -> None:
 
     mode_var = tk.StringVar(value="plan")
     mode_hint_var = tk.StringVar(value="Plan: обсуждение и советы без правки кода (при запросе можно Docs/*.md).")
-    status_var = tk.StringVar(value="Готов к диалогу. Выберите режим Plan или Code и напишите сообщение.")
+    status_var = tk.StringVar(value="Готов к диалогу. Выберите режим Plan, Code или MCP и напишите сообщение.")
+    init_mcp_policy = str(settings.get("mcp_policy", "confirm_writes")).strip().lower()
+    if init_mcp_policy not in MCP_POLICY_CODE_TO_LABEL:
+        init_mcp_policy = "confirm_writes"
+    mcp_policy_label_var = tk.StringVar(value=MCP_POLICY_CODE_TO_LABEL[init_mcp_policy])
+    mcp_bridge_var = tk.BooleanVar(value=bool(settings.get("mcp_channel_bridge", True)))
+    epic_mcp_var = tk.BooleanVar(value=bool(settings.get("epic_mcp_enabled", True)))
     chat_history: list[dict] = []
 
     def on_mode_change(*_args):
-        if mode_var.get() == "plan":
+        m = mode_var.get()
+        if m == "plan":
             mode_hint_var.set("Plan: рассуждения и планирование без кода (при явном запросе — только Docs/*.md).")
+        elif m == "mcp":
+            mode_hint_var.set("MCP: пошаговый агент для UE 5.8 (шаги MCP выполняются с быстрым мышлением LOW).")
         else:
             mode_hint_var.set("Code: написание кода, создание и изменение файлов проекта.")
 
     mode_var.trace_add("write", on_mode_change)
 
-    ttk.Label(main, text=f"UE AI Studio Agent v{APP_VERSION} (чат + Plan / Code)", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+    ttk.Label(main, text=f"UE AI Studio Agent v{APP_VERSION} (Plan / Code / MCP)", font=("Segoe UI", 14, "bold")).pack(anchor="w")
 
     top_cfg = ttk.Frame(main)
     top_cfg.pack(fill="x", pady=(6, 4))
@@ -2388,7 +4760,13 @@ def launch_gui(base_dir: Path) -> None:
         cur["url_read_enabled"] = bool(url_read_var.get())
         cur["auto_run_scripts"] = bool(auto_run_var.get())
         cur["keep_ue_open_after_script"] = bool(keep_open_var.get())
+        cur["mcp_policy"] = MCP_POLICY_LABEL_TO_CODE.get(mcp_policy_label_var.get(), "confirm_writes")
+        cur["mcp_channel_bridge"] = bool(mcp_bridge_var.get())
+        cur["epic_mcp_enabled"] = bool(epic_mcp_var.get())
+        cur.setdefault("mcp_max_steps", MCP_DEFAULT_MAX_STEPS)
         cur.setdefault("ue_execute_python", False)
+        cur.setdefault("epic_mcp_url", EPIC_MCP_DEFAULT_URL)
+        cur.setdefault("epic_mcp_notice_shown", False)
         write_json(base_dir / CONFIG_FILE, cur)
         active_combo["values"] = list(cur["projects"].keys())
         if not quiet:
@@ -2431,88 +4809,114 @@ def launch_gui(base_dir: Path) -> None:
             apply_btn.configure(text="Применить", state="disabled")
             discard_btn.configure(state="disabled")
 
-    def render_chat_feed():
+    chat_render_state = {"count": 0, "has_placeholder": False, "link_idx": 0}
+
+    def _insert_chat_message(msg: dict):
+        role = msg.get("role")
+        m_mode = (msg.get("mode") or "plan").upper() if msg.get("mode") == "mcp" else (msg.get("mode") or "plan").capitalize()
+        ts = msg.get("ts") or ""
+        if role == "system":
+            chat_box.insert("end", clean_for_tk(f"{msg.get('text', '')}\\n"), "sys_note")
+            return
+        if role == "user":
+            th_lbl = msg.get("thinking")
+            hdr_extra = f" • Мышление: {th_lbl}" if th_lbl else ""
+            if msg.get("urlCount"):
+                hdr_extra += f" • Ссылки: {msg['urlCount']} шт."
+            chat_box.insert("end", clean_for_tk(f"Вы  •  {ts}  [{m_mode}{hdr_extra}]\\n"), "user_hdr")
+            atts = msg.get("attachments") or []
+            if atts:
+                chat_box.insert("end", clean_for_tk("[Файл] Вложения: " + ", ".join(atts) + "\\n"), "sys_note")
+            chat_box.insert("end", clean_for_tk(f"{msg.get('text', '')}\\n\\n"), "msg_body")
+            return
+
+        chat_box.insert("end", clean_for_tk(f"UE AI Agent  •  {ts}  [{m_mode}]\\n"), "ai_hdr")
+        mcp_trace = msg.get("mcpTrace") or []
+        if mcp_trace:
+            chat_box.insert("end", "Шаги MCP-агента:\\n", "src_hdr")
+            for trace_line in mcp_trace:
+                chat_box.insert("end", clean_for_tk(f"  • {trace_line}\\n"), "sys_note")
+        chat_box.insert("end", clean_for_tk(f"{msg.get('text', '')}\\n"), "msg_body")
+        steps = msg.get("planSteps") or []
+        if steps:
+            for idx, st in enumerate(steps, 1):
+                chat_box.insert("end", clean_for_tk(f"  {idx}. {st}\\n"), "msg_body")
+        sources = msg.get("sources") or []
+        if sources:
+            chat_box.insert("end", "Источники (прочитанные ссылки):\\n", "src_hdr")
+            for src in sources:
+                if not isinstance(src, dict):
+                    continue
+                s_url = (src.get("url") or "").strip()
+                if not s_url.startswith(("https://", "http://")):
+                    continue
+                s_title = clean_for_tk(src.get("title") or s_url)
+                safe_url = clean_for_tk(s_url)
+                tg = f"src_link_{chat_render_state['link_idx']}"
+                chat_render_state["link_idx"] += 1
+                chat_box.tag_configure(tg, font=("Segoe UI", 9, "underline"), foreground="#0369a1")
+                chat_box.tag_bind(tg, "<Enter>", lambda _e: chat_box.configure(cursor="hand2"))
+                chat_box.tag_bind(tg, "<Leave>", lambda _e: chat_box.configure(cursor="xterm"))
+                chat_box.tag_bind(tg, "<Button-1>", lambda _e, u=s_url: webbrowser.open(u))
+                if s_title and s_title != safe_url:
+                    chat_box.insert("end", f"  • {s_title}: ", "sys_note")
+                    chat_box.insert("end", safe_url + "\\n", tg)
+                else:
+                    chat_box.insert("end", "  • ", "sys_note")
+                    chat_box.insert("end", safe_url + "\\n", tg)
+        url_errs = msg.get("urlErrors") or []
+        if url_errs:
+            chat_box.insert("end", "Не удалось прочитать ссылки (при необходимости вставьте текст или скриншот через Ctrl+V):\\n", "sys_note")
+            for ue in url_errs:
+                if isinstance(ue, dict):
+                    chat_box.insert("end", clean_for_tk(f"  • {ue.get('url', '')}: {ue.get('reason', '')}\\n"), "sys_note")
+        diff_lines = msg.get("diffLines") or []
+        if diff_lines:
+            chat_box.insert("end", "\\n", "msg_body")
+            for line in diff_lines:
+                safe_line = clean_for_tk(line)
+                if line.startswith("=== "):
+                    chat_box.insert("end", safe_line + "\\n", "diff_header")
+                elif line.startswith("+") and not line.startswith("+++"):
+                    chat_box.insert("end", safe_line + "\\n", "diff_add")
+                elif line.startswith("-") and not line.startswith("---"):
+                    chat_box.insert("end", safe_line + "\\n", "diff_del")
+                else:
+                    chat_box.insert("end", safe_line + "\\n", "diff_meta")
+        chat_box.insert("end", "\\n", "msg_body")
+
+    def render_chat_feed(force_full: bool = False):
         chat_box.configure(state="normal")
-        chat_box.delete("1.0", "end")
-        for tg in list(chat_box.tag_names()):
-            if tg.startswith("src_link_"):
-                chat_box.tag_delete(tg)
-        link_idx = 0
-        if not chat_history:
-            chat_box.insert(
-                "end",
-                "Чат по проекту пуст.\\n"
-                "• В режиме Plan можно обсуждать архитектуру и задачи без изменения кода.\\n"
-                "• В режиме Code — создавать и редактировать файлы проекта с проверкой diff.\\n",
-                "sys_note",
-            )
-        for msg in chat_history:
-            role = msg.get("role")
-            m_mode = (msg.get("mode") or "plan").capitalize()
-            ts = msg.get("ts") or ""
-            if role == "system":
-                chat_box.insert("end", clean_for_tk(f"{msg.get('text', '')}\\n"), "sys_note")
-                continue
-            if role == "user":
-                th_lbl = msg.get("thinking")
-                hdr_extra = f" • Мышление: {th_lbl}" if th_lbl else ""
-                if msg.get("urlCount"):
-                    hdr_extra += f" • Ссылки: {msg['urlCount']} шт."
-                chat_box.insert("end", clean_for_tk(f"Вы  •  {ts}  [{m_mode}{hdr_extra}]\\n"), "user_hdr")
-                atts = msg.get("attachments") or []
-                if atts:
-                    chat_box.insert("end", clean_for_tk("[Файл] Вложения: " + ", ".join(atts) + "\\n"), "sys_note")
-                chat_box.insert("end", clean_for_tk(f"{msg.get('text', '')}\\n\\n"), "msg_body")
+        need_full = force_full or not chat_history or len(chat_history) < chat_render_state["count"]
+        if need_full:
+            chat_box.delete("1.0", "end")
+            for tg in list(chat_box.tag_names()):
+                if tg.startswith("src_link_"):
+                    chat_box.tag_delete(tg)
+            chat_render_state["count"] = 0
+            chat_render_state["link_idx"] = 0
+            if not chat_history:
+                chat_box.insert(
+                    "end",
+                    "Чат по проекту пуст.\\n"
+                    "• В режиме Plan можно обсуждать архитектуру и задачи без изменения кода.\\n"
+                    "• В режиме Code — создавать и редактировать файлы проекта с проверкой diff.\\n"
+                    "• В режиме MCP — работать напрямую в живом редакторе UE 5.8 (сцена, модели, сплайны, PCG, C++ через diff).\\n",
+                    "sys_note",
+                )
+                chat_render_state["has_placeholder"] = True
             else:
-                chat_box.insert("end", clean_for_tk(f"UE AI Agent  •  {ts}  [{m_mode}]\\n"), "ai_hdr")
-                chat_box.insert("end", clean_for_tk(f"{msg.get('text', '')}\\n"), "msg_body")
-                steps = msg.get("planSteps") or []
-                if steps:
-                    for idx, st in enumerate(steps, 1):
-                        chat_box.insert("end", clean_for_tk(f"  {idx}. {st}\\n"), "msg_body")
-                sources = msg.get("sources") or []
-                if sources:
-                    chat_box.insert("end", "Источники (прочитанные ссылки):\\n", "src_hdr")
-                    for src in sources:
-                        if not isinstance(src, dict):
-                            continue
-                        s_url = (src.get("url") or "").strip()
-                        if not s_url.startswith(("https://", "http://")):
-                            continue
-                        s_title = clean_for_tk(src.get("title") or s_url)
-                        safe_url = clean_for_tk(s_url)
-                        tg = f"src_link_{link_idx}"
-                        link_idx += 1
-                        chat_box.tag_configure(tg, font=("Segoe UI", 9, "underline"), foreground="#0369a1")
-                        chat_box.tag_bind(tg, "<Enter>", lambda _e: chat_box.configure(cursor="hand2"))
-                        chat_box.tag_bind(tg, "<Leave>", lambda _e: chat_box.configure(cursor="xterm"))
-                        chat_box.tag_bind(tg, "<Button-1>", lambda _e, u=s_url: webbrowser.open(u))
-                        if s_title and s_title != safe_url:
-                            chat_box.insert("end", f"  • {s_title}: ", "sys_note")
-                            chat_box.insert("end", safe_url + "\\n", tg)
-                        else:
-                            chat_box.insert("end", "  • ", "sys_note")
-                            chat_box.insert("end", safe_url + "\\n", tg)
-                url_errs = msg.get("urlErrors") or []
-                if url_errs:
-                    chat_box.insert("end", "Не удалось прочитать ссылки (при необходимости вставьте текст или скриншот через Ctrl+V):\\n", "sys_note")
-                    for ue in url_errs:
-                        if isinstance(ue, dict):
-                            chat_box.insert("end", clean_for_tk(f"  • {ue.get('url', '')}: {ue.get('reason', '')}\\n"), "sys_note")
-                diff_lines = msg.get("diffLines") or []
-                if diff_lines:
-                    chat_box.insert("end", "\\n", "msg_body")
-                    for line in diff_lines:
-                        safe_line = clean_for_tk(line)
-                        if line.startswith("=== "):
-                            chat_box.insert("end", safe_line + "\\n", "diff_header")
-                        elif line.startswith("+") and not line.startswith("+++"):
-                            chat_box.insert("end", safe_line + "\\n", "diff_add")
-                        elif line.startswith("-") and not line.startswith("---"):
-                            chat_box.insert("end", safe_line + "\\n", "diff_del")
-                        else:
-                            chat_box.insert("end", safe_line + "\\n", "diff_meta")
-                chat_box.insert("end", "\\n", "msg_body")
+                chat_render_state["has_placeholder"] = False
+                for msg in chat_history:
+                    _insert_chat_message(msg)
+                chat_render_state["count"] = len(chat_history)
+        elif len(chat_history) > chat_render_state["count"]:
+            if chat_render_state["has_placeholder"]:
+                chat_box.delete("1.0", "end")
+                chat_render_state["has_placeholder"] = False
+            for msg in chat_history[chat_render_state["count"] :]:
+                _insert_chat_message(msg)
+            chat_render_state["count"] = len(chat_history)
         chat_box.configure(state="disabled")
         chat_box.see("end")
 
@@ -2524,7 +4928,7 @@ def launch_gui(base_dir: Path) -> None:
             chat_history.extend(load_chat_history(proj_root))
         except Exception:
             pass
-        render_chat_feed()
+        render_chat_feed(force_full=True)
         update_apply_button()
 
     def on_project_selected(_event=None):
@@ -2536,7 +4940,7 @@ def launch_gui(base_dir: Path) -> None:
             write_json(base_dir / CONFIG_FILE, cur)
             reload_project_chat()
             refresh_scripts_list()
-            refresh_bridge_status()
+            refresh_bridge_status(async_probe=True, force_rerun=True)
             status_var.set(f"Переключено на проект: {selected}")
 
     active_combo.bind("<<ComboboxSelected>>", on_project_selected)
@@ -2544,9 +4948,31 @@ def launch_gui(base_dir: Path) -> None:
     mode_row = ttk.Frame(main)
     mode_row.pack(fill="x", pady=(2, 2))
     ttk.Label(mode_row, text="Режим:").pack(side="left", padx=(0, 6))
-    ttk.Radiobutton(mode_row, text="Plan (без кода)", variable=mode_var, value="plan").pack(side="left", padx=(0, 8))
-    ttk.Radiobutton(mode_row, text="Code (код и правки)", variable=mode_var, value="code").pack(side="left", padx=(0, 12))
-    ttk.Label(mode_row, textvariable=mode_hint_var, foreground="#475569").pack(side="left", fill="x", expand=True)
+    ttk.Radiobutton(mode_row, text="Plan (без кода)", variable=mode_var, value="plan").pack(side="left", padx=(0, 6))
+    ttk.Radiobutton(mode_row, text="Code (diff)", variable=mode_var, value="code").pack(side="left", padx=(0, 6))
+    ttk.Radiobutton(mode_row, text="MCP (редактор)", variable=mode_var, value="mcp").pack(side="left", padx=(0, 10))
+    ttk.Label(mode_row, text="Политика MCP:").pack(side="left", padx=(0, 4))
+    mcp_policy_combo = ttk.Combobox(
+        mode_row,
+        textvariable=mcp_policy_label_var,
+        values=[label for _code, label in MCP_POLICY_OPTIONS],
+        state="readonly",
+        width=22,
+    )
+    mcp_policy_combo.pack(side="left", padx=(0, 8))
+    mcp_policy_combo.bind("<<ComboboxSelected>>", lambda _e: save_cfg(quiet=True))
+
+    mcp_channels_row = ttk.Frame(main)
+    mcp_channels_row.pack(fill="x", pady=(1, 2))
+    ttk.Label(mcp_channels_row, text="Каналы MCP:").pack(side="left", padx=(0, 6))
+    mcp_bridge_chk = ttk.Checkbutton(mcp_channels_row, text="Канал 1: Мост UE", variable=mcp_bridge_var)
+    mcp_bridge_chk.pack(side="left", padx=(0, 10))
+    epic_mcp_chk = ttk.Checkbutton(mcp_channels_row, text="Канал 2: Epic MCP", variable=epic_mcp_var)
+    epic_mcp_chk.pack(side="left", padx=(0, 10))
+
+    mode_hint_row = ttk.Frame(main)
+    mode_hint_row.pack(fill="x", pady=(0, 2))
+    ttk.Label(mode_hint_row, textvariable=mode_hint_var, foreground="#475569").pack(side="left", fill="x", expand=True)
 
     def reset_chat_only(note_text: str | None = None):
         pending_patch["data"] = None
@@ -2558,7 +4984,7 @@ def launch_gui(base_dir: Path) -> None:
             save_chat_history(proj_root, chat_history)
         except Exception:
             pass
-        render_chat_feed()
+        render_chat_feed(force_full=True)
         update_apply_button()
         status_var.set("Начат новый чат.")
 
@@ -2917,6 +5343,18 @@ def launch_gui(base_dir: Path) -> None:
     )
     plus_btn.pack(side="left", fill="y", padx=(0, 6))
 
+    active_cancel = {"ev": None}
+
+    def stop_ai_loop():
+        ev = active_cancel.get("ev")
+        if ev is not None:
+            ev.set()
+            stop_btn.configure(state="disabled")
+            status_var.set("Останавливаю MCP-агента после завершения текущего шага...")
+
+    stop_btn = ttk.Button(input_row, text="Стоп", command=stop_ai_loop, state="disabled")
+    stop_btn.pack(side="right", fill="y", padx=(4, 0))
+
     ask_btn = ttk.Button(input_row, text="Отправить", command=lambda: ask_ai())
     ask_btn.pack(side="right", fill="y", padx=(6, 0))
 
@@ -2956,7 +5394,7 @@ def launch_gui(base_dir: Path) -> None:
     btn_row = ttk.Frame(main)
     btn_row.pack(fill="x", pady=4)
 
-    def set_busy(busy: bool):
+    def set_busy(busy: bool, cancellable: bool = False):
         state = "disabled" if busy else "normal"
         ask_btn.configure(state=state)
         plus_btn.configure(state=state)
@@ -2968,17 +5406,46 @@ def launch_gui(base_dir: Path) -> None:
         build_chk.configure(state=state)
         auto_run_chk.configure(state=state)
         keep_open_chk.configure(state=state)
+        mcp_bridge_chk.configure(state=state)
+        epic_mcp_chk.configure(state=state)
         install_bridge_btn.configure(state=state)
         run_script_btn.configure(state=state)
+        stop_btn.configure(state="normal" if (busy and cancellable) else "disabled")
         if busy:
             think_combo.configure(state="disabled")
+            mcp_policy_combo.configure(state="disabled")
             script_combo.configure(state="disabled")
             apply_btn.configure(state="disabled")
             discard_btn.configure(state="disabled")
         else:
             think_combo.configure(state="readonly" if thinking_var.get() else "disabled")
+            mcp_policy_combo.configure(state="readonly")
             script_combo.configure(state="readonly" if script_combo["values"] else "disabled")
             update_apply_button()
+
+    def confirm_mcp_write_from_worker(tool_name: str, args: dict) -> bool:
+        done = threading.Event()
+        answer = {"ok": False}
+        args_preview = clean_for_tk(json.dumps(args or {}, ensure_ascii=False, indent=2)[:1200])
+
+        def ask_on_ui():
+            try:
+                answer["ok"] = bool(
+                    messagebox.askyesno(
+                        "Подтверждение действия MCP",
+                        f"Агент хочет выполнить изменяющее действие в проекте/редакторе:\\n\\n"
+                        f"Инструмент: {tool_name}\\n\\n"
+                        f"Параметры:\\n{args_preview}\\n\\n"
+                        "Разрешить выполнение?",
+                        parent=root,
+                    )
+                )
+            finally:
+                done.set()
+
+        root.after(0, ask_on_ui)
+        done.wait()
+        return answer["ok"]
 
     def ask_ai():
         save_cfg(quiet=True)
@@ -3000,8 +5467,13 @@ def launch_gui(base_dir: Path) -> None:
         cur_think_on = bool(thinking_var.get())
         cur_effort = THINKING_LABEL_TO_CODE.get(effort_label_var.get(), "MEDIUM")
         cur_url_read = bool(url_read_var.get())
+        cur_mcp_policy = MCP_POLICY_LABEL_TO_CODE.get(mcp_policy_label_var.get(), "confirm_writes")
+        cur_mcp_max_steps = int(cur.get("mcp_max_steps") or MCP_DEFAULT_MAX_STEPS)
         detected_urls = extract_urls_from_text(msg_text) if cur_url_read else []
-        think_badge = THINKING_SHORT_NAMES.get(cur_effort, cur_effort) if cur_think_on else "Выкл"
+        if cur_mode == "mcp":
+            think_badge = "LOW (авто)" if cur_think_on else "Выкл"
+        else:
+            think_badge = THINKING_SHORT_NAMES.get(cur_effort, cur_effort) if cur_think_on else "Выкл"
         history_snapshot = [m for m in chat_history if m.get("role") in ("user", "model")]
         sent_attachments = [dict(a) for a in pending_attachments]
         att_labels = [f"{a['name']} ({a['displaySize']})" for a in sent_attachments]
@@ -3021,11 +5493,16 @@ def launch_gui(base_dir: Path) -> None:
         render_chat_feed()
         task_box.delete("1.0", "end")
 
+        cancel_ev = threading.Event()
+        active_cancel["ev"] = cancel_ev
+
         if detected_urls:
             status_var.set(f"Читаю ссылки из сообщения ({len(detected_urls)} шт.)...")
+        elif cur_mode == "mcp":
+            status_var.set(f"Запускаю MCP-агента (политика: {MCP_POLICY_CODE_TO_LABEL.get(cur_mcp_policy, cur_mcp_policy)})...")
         else:
             status_var.set(f"Отправляю сообщение ({cur_mode.upper()}, мышление: {think_badge}) в Gemini...")
-        set_busy(True)
+        set_busy(True, cancellable=(cur_mode == "mcp"))
 
         def worker():
             try:
@@ -3039,22 +5516,63 @@ def launch_gui(base_dir: Path) -> None:
                             f"Отправляю сообщение ({cur_mode.upper()}, мышление: {think_badge}, ссылок: {len(url_pages)}) в Gemini..."
                         ),
                     )
-                ctx = collect_safe_context(proj_root)
-                res = request_gemini_chat(
-                    key,
-                    cur.get("model", "gemini-4-hydrogen"),
-                    cur["active_project"],
-                    cur_mode,
-                    history_snapshot,
-                    msg_text,
-                    build_var.get(),
-                    ctx,
-                    attachments=sent_attachments,
-                    thinking_enabled=cur_think_on,
-                    thinking_effort=cur_effort,
-                    url_pages=url_pages,
-                    url_errors=url_errors,
-                )
+
+                if cur_mode == "mcp":
+                    res = request_gemini_mcp_loop(
+                        key,
+                        cur.get("model", "gemini-4-hydrogen"),
+                        cur["active_project"],
+                        proj_root,
+                        base_dir,
+                        history_snapshot,
+                        msg_text,
+                        build_var.get(),
+                        attachments=sent_attachments,
+                        thinking_enabled=cur_think_on,
+                        thinking_effort=cur_effort,
+                        url_pages=url_pages,
+                        url_errors=url_errors,
+                        mcp_policy=cur_mcp_policy,
+                        max_steps=cur_mcp_max_steps,
+                        on_step=lambda _s, _m, lbl: root.after(0, lambda t=lbl: status_var.set(t)),
+                        confirm_fn=confirm_mcp_write_from_worker,
+                        cancel_event=cancel_ev,
+                        epic_mcp_enabled=bool(epic_mcp_var.get()),
+                        bridge_channel_enabled=bool(mcp_bridge_var.get()),
+                    )
+                else:
+                    if cur_mode == "plan":
+                        ctx_budget = 35_000 if sent_attachments else 70_000
+                    else:
+                        ctx_budget = 180_000
+                    ctx = collect_safe_context(proj_root, max_total_chars=ctx_budget)
+
+                    def on_stream_progress(stage: str, thought_c: int, out_c: int):
+                        if stage == "thinking":
+                            txt = f"Gemini думает ({thought_c} симв.)..."
+                        elif stage == "text":
+                            txt = f"Gemini формирует ответ ({out_c} симв.)..."
+                        else:
+                            return
+                        root.after(0, lambda msg=txt: status_var.set(msg))
+
+                    res = request_gemini_chat(
+                        key,
+                        cur.get("model", "gemini-4-hydrogen"),
+                        cur["active_project"],
+                        cur_mode,
+                        history_snapshot,
+                        msg_text,
+                        build_var.get(),
+                        ctx,
+                        attachments=sent_attachments,
+                        thinking_enabled=cur_think_on,
+                        thinking_effort=cur_effort,
+                        url_pages=url_pages,
+                        url_errors=url_errors,
+                        on_progress=on_stream_progress,
+                    )
+
                 allowed_changes, blocked_paths = filter_changes_for_mode(cur_mode, res.get("changes", []))
                 diff_lines: list[str] = []
                 for item in allowed_changes:
@@ -3082,6 +5600,7 @@ def launch_gui(base_dir: Path) -> None:
                     "mode": cur_mode,
                     "text": reply_text,
                     "planSteps": res.get("planSteps") or [],
+                    "mcpTrace": res.get("toolLog") or [],
                     "sources": res.get("sources") or [],
                     "urlErrors": url_errors,
                     "diffLines": diff_lines,
@@ -3090,18 +5609,23 @@ def launch_gui(base_dir: Path) -> None:
                 }
 
                 def finish_ok():
+                    active_cancel["ev"] = None
                     chat_history.append(ai_entry)
                     save_chat_history(proj_root, chat_history)
                     if allowed_changes:
                         pending_patch["data"] = {
-                            "buildRecommended": bool(res.get("buildRecommended")) and cur_mode == "code",
+                            "buildRecommended": bool(res.get("buildRecommended")) and cur_mode in ("code", "mcp"),
                             "changes": allowed_changes,
                         }
                         status_var.set(f"Получены правки ({len(allowed_changes)} файл.). Нажмите «Применить» или продолжайте чат.")
                     else:
                         pending_patch["data"] = None
                         turn_cnt = sum(1 for m in chat_history if m.get("role") in ("user", "model"))
-                        if url_errors and not url_pages:
+                        if res.get("cancelled"):
+                            status_var.set(f"MCP-агент остановлен пользователем (шагов: {res.get('stepsUsed', 0)}).")
+                        elif cur_mode == "mcp":
+                            status_var.set(f"MCP-задача завершена (шагов: {res.get('stepsUsed', 0)}).")
+                        elif url_errors and not url_pages:
                             status_var.set("Ответ получен (часть ссылок не удалось загрузить — см. подсказку в чате).")
                         elif turn_cnt >= 16:
                             status_var.set(
@@ -3110,6 +5634,7 @@ def launch_gui(base_dir: Path) -> None:
                         else:
                             status_var.set("Ответ получен.")
                     render_chat_feed()
+                    refresh_bridge_status(async_probe=True, force_rerun=True)
                     set_busy(False)
 
                 root.after(0, finish_ok)
@@ -3117,6 +5642,7 @@ def launch_gui(base_dir: Path) -> None:
                 err_msg = str(exc)
 
                 def finish_err(err_msg=err_msg):
+                    active_cancel["ev"] = None
                     chat_history.append({"role": "system", "text": f"⚠ Ошибка: {err_msg}", "ts": time.strftime("%H:%M")})
                     save_chat_history(proj_root, chat_history)
                     render_chat_feed()
@@ -3145,26 +5671,145 @@ def launch_gui(base_dir: Path) -> None:
             script_var.set("")
         script_combo.configure(state="readonly" if scripts else "disabled")
 
-    def refresh_bridge_status():
-        try:
-            proj_root = active_project_root(load_settings(base_dir))
+    _init_proto, _init_rev = get_embedded_bridge_meta()
+    bridge_poll_state = {
+        "in_flight": False,
+        "gen": 0,
+        "rerun": False,
+        "last_info": None,
+        "last_epic_info": None,
+        "last_exp_proto": _init_proto,
+        "last_exp_rev": _init_rev,
+    }
+
+    def _collect_bridge_probe_snapshot():
+        cur = load_settings(base_dir)
+        bridge_enabled = bool(cur.get("mcp_channel_bridge", True))
+        epic_enabled = bool(cur.get("epic_mcp_enabled", True))
+        epic_url = str(cur.get("epic_mcp_url") or EPIC_MCP_DEFAULT_URL)
+        epic_info = probe_epic_mcp_status(epic_url, enabled=epic_enabled, timeout=0.45)
+        notice = maybe_record_epic_security_notice(base_dir, epic_info)
+        proj_root = active_project_root(cur)
+        if bridge_enabled:
             info = probe_ue_bridge_status(proj_root, base_dir)
-            st = info.get("status")
-            if st == "bridge_ready":
-                bridge_status_var.set(f"UE 5.8: открыт (мост :{info.get('port')})")
-            elif st == "editor_no_bridge":
-                if info.get("installed"):
-                    bridge_status_var.set("UE 5.8: открыт (перезапустите UE для моста)")
-                else:
-                    bridge_status_var.set("UE 5.8: открыт (мост не установлен)")
-            else:
-                bridge_status_var.set("UE 5.8: закрыт" + (" (мост готов)" if info.get("installed") else ""))
-        except Exception:
-            bridge_status_var.set("UE 5.8: выберите проект")
+        else:
+            info = {
+                "enabled": False,
+                "status": "disabled",
+                "installed": (proj_root / "Content" / "Python" / "ue_editor_bridge.py").is_file(),
+                "editor_running": editor_is_running(),
+            }
+        exp_proto, exp_rev = get_embedded_bridge_meta()
+        status_text = format_dual_channel_status(info, epic_info, exp_proto, exp_rev, bridge_channel_enabled=bridge_enabled)
+        return proj_root, notice, status_text, info, epic_info, exp_proto, exp_rev
+
+    def _apply_bridge_probe_snapshot(
+        proj_root,
+        notice,
+        status_text: str,
+        info=None,
+        epic_info=None,
+        exp_proto=None,
+        exp_rev=None,
+    ):
+        if info is not None:
+            bridge_poll_state["last_info"] = info
+        if epic_info is not None:
+            bridge_poll_state["last_epic_info"] = epic_info
+        if exp_proto is not None:
+            bridge_poll_state["last_exp_proto"] = exp_proto
+        if exp_rev is not None:
+            bridge_poll_state["last_exp_rev"] = exp_rev
+        if notice:
+            chat_history.append({"role": "system", "text": notice, "ts": time.strftime("%H:%M")})
+            save_chat_history(proj_root, chat_history)
+            render_chat_feed()
+        bridge_status_var.set(status_text)
+
+    def _apply_optimistic_channel_status():
+        bridge_enabled = bool(mcp_bridge_var.get())
+        epic_enabled = bool(epic_mcp_var.get())
+        base_info = dict(bridge_poll_state.get("last_info") or {})
+        if not bridge_enabled:
+            base_info["enabled"] = False
+            base_info["status"] = "disabled"
+        elif base_info.get("status") == "disabled":
+            base_info["status"] = "editor_closed"
+        base_epic = dict(bridge_poll_state.get("last_epic_info") or {})
+        if not epic_enabled:
+            base_epic = {"enabled": False, "status": "disabled", "port": base_epic.get("port", 8000)}
+        elif not base_epic or base_epic.get("status") == "disabled":
+            base_epic = {"enabled": True, "status": "offline", "port": base_epic.get("port", 8000)}
+        exp_proto = int(bridge_poll_state.get("last_exp_proto") or _init_proto)
+        exp_rev = int(bridge_poll_state.get("last_exp_rev") or _init_rev)
+        bridge_status_var.set(
+            format_dual_channel_status(base_info, base_epic, exp_proto, exp_rev, bridge_channel_enabled=bridge_enabled)
+        )
+
+    def refresh_bridge_status(async_probe: bool = False, force_rerun: bool = False):
+        if not async_probe:
+            bridge_poll_state["gen"] += 1
+            try:
+                proj_root, notice, status_text, info, epic_info, exp_proto, exp_rev = _collect_bridge_probe_snapshot()
+                _apply_bridge_probe_snapshot(proj_root, notice, status_text, info, epic_info, exp_proto, exp_rev)
+            except Exception:
+                bridge_status_var.set("UE 5.8: выберите проект")
+            return
+
+        if bridge_poll_state["in_flight"]:
+            if force_rerun:
+                bridge_poll_state["gen"] += 1
+                bridge_poll_state["rerun"] = True
+            return
+        bridge_poll_state["in_flight"] = True
+        bridge_poll_state["rerun"] = False
+        if force_rerun:
+            bridge_poll_state["gen"] += 1
+        req_gen = bridge_poll_state["gen"]
+
+        def probe_worker():
+            try:
+                proj_root, notice, status_text, info, epic_info, exp_proto, exp_rev = _collect_bridge_probe_snapshot()
+
+                def on_done():
+                    bridge_poll_state["in_flight"] = False
+                    if req_gen == bridge_poll_state["gen"]:
+                        _apply_bridge_probe_snapshot(proj_root, notice, status_text, info, epic_info, exp_proto, exp_rev)
+                    if bridge_poll_state["rerun"]:
+                        bridge_poll_state["rerun"] = False
+                        refresh_bridge_status(async_probe=True)
+
+                with contextlib.suppress(Exception):
+                    root.after(0, on_done)
+            except Exception:
+                def on_err():
+                    bridge_poll_state["in_flight"] = False
+                    if req_gen == bridge_poll_state["gen"]:
+                        bridge_status_var.set("UE 5.8: выберите проект")
+                    if bridge_poll_state["rerun"]:
+                        bridge_poll_state["rerun"] = False
+                        refresh_bridge_status(async_probe=True)
+
+                with contextlib.suppress(Exception):
+                    root.after(0, on_err)
+
+        threading.Thread(target=probe_worker, daemon=True).start()
+
+    def on_mcp_channel_toggle(*_args):
+        save_cfg(quiet=True)
+        if str(ask_btn.cget("state")) != "disabled":
+            _apply_optimistic_channel_status()
+            b_txt = "вкл" if mcp_bridge_var.get() else "выкл"
+            e_txt = "вкл" if epic_mcp_var.get() else "выкл"
+            status_var.set(f"Каналы MCP сохранены: Мост UE ({b_txt}), Epic MCP ({e_txt}).")
+            root.after_idle(lambda: refresh_bridge_status(async_probe=True, force_rerun=True))
+
+    mcp_bridge_var.trace_add("write", on_mcp_channel_toggle)
+    epic_mcp_var.trace_add("write", on_mcp_channel_toggle)
 
     def schedule_bridge_poll():
         if str(ask_btn.cget("state")) != "disabled":
-            refresh_bridge_status()
+            refresh_bridge_status(async_probe=True)
         root.after(4500, schedule_bridge_poll)
 
     def ensure_python_plugin_ready(proj_root: Path) -> bool:
@@ -3207,7 +5852,7 @@ def launch_gui(base_dir: Path) -> None:
             })
             save_chat_history(proj_root, chat_history)
             render_chat_feed()
-            refresh_bridge_status()
+            refresh_bridge_status(async_probe=True, force_rerun=True)
             status_var.set("Мост UE 5.8 установлен в Content/Python/.")
             extra_msg = "\\n\\nТак как Unreal Editor сейчас открыт, один раз перезапустите его, чтобы мост активировался." if editor_is_running() else ""
             messagebox.showinfo(
@@ -3264,7 +5909,7 @@ def launch_gui(base_dir: Path) -> None:
                             last_err_log = proj_root / r["log_rel"]
                     save_chat_history(proj_root, chat_history)
                     render_chat_feed()
-                    refresh_bridge_status()
+                    refresh_bridge_status(async_probe=True, force_rerun=True)
                     set_busy(False)
                     if had_err:
                         status_var.set(f"Скрипт завершился с ошибкой. Лог: {results[-1]['log_rel']}")
@@ -3291,7 +5936,7 @@ def launch_gui(base_dir: Path) -> None:
                     chat_history.append({"role": "system", "text": f"⚠ Запуск скрипта прерван: {err_msg}", "ts": time.strftime("%H:%M")})
                     save_chat_history(proj_root, chat_history)
                     render_chat_feed()
-                    refresh_bridge_status()
+                    refresh_bridge_status(async_probe=True, force_rerun=True)
                     status_var.set(f"Ошибка запуска скрипта: {err_msg}")
                     set_busy(False)
                     messagebox.showerror("Запуск скрипта UE 5.8", err_msg, parent=root)
@@ -3470,9 +6115,30 @@ def launch_gui(base_dir: Path) -> None:
     render_attachments()
     reload_project_chat()
     refresh_scripts_list()
-    refresh_bridge_status()
+    refresh_bridge_status(async_probe=True)
     root.after(150, lambda: enable_windows_drag_drop(root, add_attachment_paths))
     root.after(4500, schedule_bridge_poll)
+    if on_ready is not None:
+        gui_ctx = {
+            "root": root,
+            "base_dir": base_dir,
+            "bridge_status_var": bridge_status_var,
+            "status_var": status_var,
+            "mode_var": mode_var,
+            "mcp_bridge_var": mcp_bridge_var,
+            "epic_mcp_var": epic_mcp_var,
+            "mcp_bridge_chk": mcp_bridge_chk,
+            "epic_mcp_chk": epic_mcp_chk,
+            "mcp_channels_row": mcp_channels_row,
+            "mode_row": mode_row,
+            "mode_hint_row": mode_hint_row,
+            "ue_opts_row": ue_opts_row,
+            "install_bridge_btn": install_bridge_btn,
+            "ask_btn": ask_btn,
+            "set_busy": set_busy,
+            "refresh_bridge_status": refresh_bridge_status,
+        }
+        root.after(180, lambda: on_ready(gui_ctx))
     root.mainloop()
 
 
@@ -3532,21 +6198,39 @@ export function buildDesktopUserGuideMd(): string {
 - В поле **«Активный проект»** можно выбрать проект из выпадающего списка или ввести новое имя, указать его папку и нажать **«Сохранить пути»**.
 - Переписка, резервные копии, логи и снимки хранятся отдельно внутри каждого проекта в папке \`<Папка проекта>/_AIAgent/\`.
 
-### Режимы Plan и Code
+### Режимы Plan, Code и MCP (редактор)
 - **Plan (без кода)** — режим обсуждения, анализа ошибок, архитектуры и составления планов. Модель **не может** менять код в \`Source/\`, \`Config/\`, \`Scripts/\`. Единственное исключение: если вы сами попросите сохранить план в документ, модель может предложить файл в \`Docs/*.md\`.
-- **Code (код и правки)** — режим работы с файлами. Модель отвечает и при необходимости предлагает готовые изменения файлов для проверки.
+- **Code (diff)** — классический режим работы с файлами за один запрос. Модель отвечает и предлагает готовые изменения файлов для проверки diff и применения кнопкой **«Применить»**.
+- **MCP (редактор)** — пошаговый агентный режим через Gemini Function Calling с поддержкой **двух локальных каналов UE 5.8**:
+  - **Канал 1 (\`ue_editor_bridge.py\` v2.6):** чтение файлов проекта, логов \`Saved/Logs\` (\`ue_get_output_log\` — работает даже при закрытом UE), инспекция акторов уровня и Content Browser, скриншот вьюпорта (\`ue_capture_viewport\`, ждёт запись файла до \`30\` сек по умолчанию или до \`120\` сек через \`timeout_sec\`), расстановка/правка/удаление акторов, сплайны, 3D-меши \`GeometryScript\` (при необходимости включает \`GeometryScripting\` в \`*.uproject\` с резервной копией), запуск \`PCG\`, инспекция \`AnimSequence\` / \`Sequencer\` и пакетирование быстрых вызовов на тик редактора.
+  - **Канал 2 (официальный Epic Unreal MCP на \`http://127.0.0.1:8000/mcp\`):** компактные мета-инструменты \`epic_mcp_list_toolsets\`, \`epic_mcp_describe_toolset\` (с авто-фолбэком к родительскому toolset'у \`A.B\` при передаче имени метода \`A.B.Method\`), \`epic_mcp_call_tool\` и \`epic_mcp_read_skill\` (\`AgentSkillToolset\`) для работы с графами (\`Blueprint\`, \`Material\`, \`Niagara\`, \`PCG\`, \`UMG\`, \`ControlRig\`), \`Sequencer\` и \`SemanticSearchToolset\`, с предзагрузкой каталога toolset'ов и постоянным Keep-Alive соединением.
+  - **Переключатель каналов MCP (в окне под режимами):** две галочки **«Канал 1: Мост UE»** (\`mcp_channel_bridge\`) и **«Канал 2: Epic MCP»** (\`epic_mcp_enabled\`) с мгновенным сохранением в \`settings.json\`. Можно оставить оба канала, только один из них или выключить оба (тогда останутся только локальные \`project_*\` и чтение логов \`ue_get_output_log\`). Отключённый канал не передаётся в Gemini API (экономия токенов) и не опрашивается (порт \`:8000\` при снятии Канала 2 не проверяется).
+  - Изменения C++/скриптов/конфигов всегда оформляются через \`project_propose_patch\` (\`diff\` + кнопка **«Применить»**).
+  - **Политика MCP:**
+    - \`Подтверждать правки\` — чтение и осмотр (включая инструменты с \`readOnlyHint: true\` и глаголами чтения в \`snake_case\` и \`PascalCase\` — например, \`get_\`, \`list_\`, \`find_\`, \`search_\`, \`inspect_\`, \`read_\`, \`describe_\`, \`query_\`, \`check_\`, \`snapshot\`, \`ListSkills\`, \`GetSkills\`, \`FindNiagaraScripts\`, \`GetAssetDiscoveryInfo\`) выполняются автоматически, а перед изменением сцены, графов, \`*.uproject\` или вызовом \`ProgrammaticToolset\` программа спрашивает подтверждение.
+    - \`Авто в сцене (Ctrl+Z)\` — изменения сцены, графов и мешей выполняются автоматически (по умолчанию до 15 шагов — настраивается в \`settings.json\` через \`mcp_max_steps\` до 30) с поддержкой отмены по \`Ctrl+Z\` в UE; код C++ всё равно проходит через \`diff\` и **«Применить»**.
+  - Кнопка **«Стоп»** позволяет остановить цикл MCP-агента после текущего шага.
+
+### Подключение встроенного Epic Unreal MCP (канал 2, \`http://127.0.0.1:8000/mcp\`)
+1. В редакторе **Unreal Engine 5.8** откройте **Edit → Plugins**, найдите и включите встроенные плагины:
+   - **\`Unreal MCP\`** (поднимает локальный Streamable HTTP сервер на \`127.0.0.1:8000/mcp\`);
+   - **\`Toolset Registry\`** (реестр инструментов и встроенных навыков \`AgentSkillToolset\`);
+   - **\`All Toolsets\`** *(или выберите только нужные наборы инструментов: Blueprint, Material, Niagara, PCG, Sequencer, UMG, ControlRig, SemanticSearch)*.
+2. Перезапустите Unreal Editor. После запуска индикатор в окне программы покажет оба канала: **\`UE 5.8: открыт (Мост v2.6 :порт | Epic MCP :8000)\`** (если порт \`:8000\` недоступен — \`Epic MCP нет :8000\`, если канал отключён галочкой или в \`settings.json\` через \`"epic_mcp_enabled": false\` — \`Epic MCP выкл\`).
+3. **Важно по безопасности:** встроенный канал \`Unreal MCP\` в UE 5.8 не защищён токеном авторизации, поэтому программа разрешает подключение по \`epic_mcp_url\` строго к локальному адресу \`127.0.0.1\` / \`localhost\` и никогда не открывает его наружу.
 
 ### Мышление модели и уровень усилий
 - Галочка **«Мышление модели»** включает внутреннее рассуждение перед ответом.
-- **Уровень усилий:**
+- **Уровень усилий (в режимах Plan и Code):**
   - \`Низкий\` — быстрые ответы на простые вопросы, минимальный расход лимитов;
   - \`Средний (рекомендуется)\` — лучший баланс скорости и качества на каждый день;
   - \`Высокий\` — глубокий разбор сложного кода и багов;
   - \`Максимальный\` — максимум анализа для очень сложных задач (ответ дольше, расход лимитов выше).
+- На шагах **MCP (редактор)** уровень мышления автоматически переключается на быстрый \`LOW\` (и старые скриншоты/ответы инструментов сжимаются в цепочке), чтобы не тормозить каждый вызов инструмента.
 - При выключенной галочке используется самый лёгкий быстрый режим (\`LOW\` на моделях Gemini 4).
 
 ### Прикрепление файлов, картинок и архивов (\`+\`, Drag-and-Drop, Ctrl+V)
-- **Кнопка \`+\` рядом с полем ввода:** выбор файлов с диска или вставка скриншота из буфера обмена.
+- **Кнопка \`+\` рядом с полем ввода:** выбор файлов с диска, вставка скриншота из буфера обмена или прикрепление последнего лога UE 5.8 (\`Saved/Logs\`).
 - **Перетаскивание (Drag-and-Drop):** просто перетащите файл мышкой из Проводника в окно программы.
 - **\`Ctrl+V\` в поле ввода:** если в буфере обмена скопирована картинка (например, скриншот экрана Win+Shift+S или «Копировать картинку» в браузере), она автоматически прикрепится к сообщению.
 - **Что поддерживается:** изображения (\`.png\`, \`.jpg\`, \`.webp\`, \`.gif\`), \`PDF\`, Word (\`.docx\`), Excel (\`.xlsx\`, \`.csv\`, \`.tsv\`), текстовые файлы и код (\`.cpp\`, \`.h\`, \`.cs\`, \`.py\`, \`.ini\`, \`.json\`, \`.md\`, \`.txt\`, \`.log\`, \`.uproject\`), а также **\`.zip\`-архивы** (распаковываются в память без записи на диск).
@@ -3566,7 +6250,7 @@ export function buildDesktopUserGuideMd(): string {
 ### Автозапуск Python-скриптов и живой мост UE 5.8
 - В нижней части окна есть список **«Скрипт UE»** (показывает все файлы \`Scripts/*.py\` активного проекта) и кнопка **«Выполнить в UE 5.8»**.
 - **Если Unreal Editor закрыт:** программа сама запустит \`UnrealEditor.exe <проект>.uproject -ExecutePythonScript=...\` под замком \`build.lock\`, запишет вывод и ошибки в \`_AIAgent/Логи/\` и сразу выведет итог в чат. Галочка **«Оставить UE открытым»** позволяет не закрывать редактор после завершения скрипта.
-- **Если Unreal Editor уже открыт:** нажмите один раз **«Установить мост UE»** (установит \`Content/Python/ue_editor_bridge.py\` и стартёр \`init_unreal.py\`, проверит \`PythonScriptPlugin\` в \`.uproject\` и настроит отдельный локальный токен \`UE_BRIDGE_TOKEN\` в \`.env\`) и перезапустите редактор. После этого скрипты будут выполняться **мгновенно прямо в открытом редакторе** через \`register_slate_post_tick_callback()\` с поддержкой \`Ctrl+Z\` (\`ScopedEditorTransaction\`).
+- **Если Unreal Editor уже открыт:** нажмите один раз **«Установить мост UE»** (установит самую свежую версию \`Content/Python/ue_editor_bridge.py\`, обновит устаревшую копию рядом с \`ai_agent.py\`, добавит стартёр \`init_unreal.py\`, проверит \`PythonScriptPlugin\` в \`.uproject\` и настроит отдельный локальный токен \`UE_BRIDGE_TOKEN\` в \`.env\`) и перезапустите редактор. После этого статус станет **\`UE 5.8: открыт (мост v2.6 :порт)\`** — и скрипты, и инструменты режима **MCP** будут выполняться мгновенно в главном потоке UE 5.8 через \`register_slate_post_tick_callback()\` с поддержкой \`Ctrl+Z\` (\`ScopedEditorTransaction\`).
 - Галочка **«Автозапуск Scripts/*.py после применения»** выключена по умолчанию; если включить её, применённый скрипт из патча запустится автоматически сразу после сборки C++ (если она требовалась).
 - В меню **\`+\` → «Приложить последний лог UE 5.8 (Saved/Logs)»** можно в 1 клик прикрепить свежий лог редактора и последней ошибки для разбора моделью.
 
@@ -3576,7 +6260,7 @@ export function buildDesktopUserGuideMd(): string {
 - Параллельные запуски координируются замком \`build.lock\`, подробные логи пишутся в \`_AIAgent/Логи/\`.
 
 ### Память, умный «Новый чат» и «Снимок для чата»
-- Агент хранит до 60 последних сообщений в \`_AIAgent/chat_history.json\` и отправляет модели последние 12 сообщений вместе с актуальными файлами проекта и вложениями текущего хода.
+- Агент хранит до 60 последних сообщений в \`_AIAgent/chat_history.json\`. В режимах **Plan** и **Code** отправляются последние 12 сообщений вместе с актуальными безопасными файлами проекта; в режиме **MCP (редактор)** передаются список путей проекта и ключевые обзорные файлы (\`*.uproject\`, \`AGENTS.md\`, \`Docs/Выжимка_чата.md\`), а нужные файлы кода/конфигов модель читает через \`project_read_file\`.
 - Кнопка **«Новый чат»** предлагает два варианта:
   1. **Сохранить выжимку в \`Docs/Выжимка_чата.md\` и очистить** — модель сожмёт ключевые решения и планы диалога в единый документ проекта и обновит снимок, чтобы новый чат сразу помнил контекст;
   2. **Просто очистить чат** — начнёт переписку с чистого листа.
@@ -3585,6 +6269,7 @@ export function buildDesktopUserGuideMd(): string {
 ### Защита и безопасность
 - Агент работает строго внутри папки активного проекта: заблокированы выход через \`..\`, абсолютные пути, симлинки/junction, доступ к \`.git\`, чтение/отправка \`.env\` и приватных ключей, а также удаление любых файлов и папок.
 - Живой мост UE 5.8 слушает строго \`127.0.0.1\`, проверяет \`UE_BRIDGE_TOKEN\`, а произвольное выполнение кода \`ue_execute_python\` выключено по умолчанию.
+- Второй канал (\`Epic Unreal MCP\`) также ограничен адресами loopback (\`127.0.0.1\` / \`localhost\`), а при первом обнаружении активного \`:8000\` программа показывает в чате однократную памятку безопасности.
 
 ---
 
@@ -3614,7 +6299,20 @@ export function buildDesktopUserGuideMd(): string {
    - *Ожидаемо:* программа распакует архив в память и назовёт список файлов проекта.
 8. **Тест гибридного запуска Python-скрипта и живого моста UE 5.8:**
    - В режиме **Code** попросите: *«Создай простой тестовый скрипт Scripts/test_hello.py, который печатает версию движка через unreal.SystemLibrary.get_engine_version()»* и нажмите **«Применить»**.
-   - Проверьте в двух вариантах: (а) при закрытом UE нажмите **«Выполнить в UE 5.8»** — программа запустит \`UnrealEditor.exe -ExecutePythonScript\`, выведет результат в чат и закроет редактор; (б) нажмите **«Установить мост UE»**, откройте проект в Unreal Editor (статус станет *«UE 5.8: открыт (мост :...)»*) и снова нажмите **«Выполнить в UE 5.8»** — скрипт выполнится мгновенно в открытом редакторе.
+   - Проверьте в двух вариантах: (а) при закрытом UE нажмите **«Выполнить в UE 5.8»** — программа запустит \`UnrealEditor.exe -ExecutePythonScript\`, выведет результат в чат (и закроет редактор, если снята галочка «Оставить UE открытым»); (б) нажмите **«Установить мост UE»**, откройте проект в Unreal Editor (статус станет *«UE 5.8: открыт (мост v2.6 :...)»*) и снова нажмите **«Выполнить в UE 5.8»** — скрипт выполнится мгновенно в открытом редакторе.
+9. **Тест режима MCP (канал 1 — мост v2.6) в живом редакторе UE 5.8:**
+   - Откройте проект в Unreal Editor с активным мостом v2 (\`Мост v2.6 :...\`), переключите режим на **MCP (редактор)** и отправьте: *«Посмотри, какие акторы есть на текущем уровне, сделай скриншот вьюпорта и создай тестовый PointLight с меткой AI_TestLight в точке [0, 0, 250]»*.
+   - *Ожидаемо:* при политике \`Подтверждать правки\` программа автоматически прочитает уровень и снимок вьюпорта, спросит подтверждение перед спавном \`PointLight\`, поставит свет (отменяется по \`Ctrl+Z\`) и покажет шаги в блоке *«Шаги MCP-агента»*. Если дополнительно попросить создать 3D-меш через \`GeometryScript\`, при выключенном \`GeometryScripting\` агент предложит включить его в \`*.uproject\` с резервной копией и перезапустить редактор.
+10. **Тест второго канала — официального Epic Unreal MCP (\`:8000/mcp\`):**
+    - Включите в UE 5.8 плагины **Unreal MCP**, **Toolset Registry** и **All Toolsets** (перезапустите редактор). Убедитесь, что строка статуса показывает \`Мост v2.6 :... | Epic MCP :8000\`, а в чате один раз появилась памятка про \`127.0.0.1\`.
+   - В режиме **MCP (редактор)** с политикой \`Подтверждать правки\` отправьте: *«Посмотри доступные toolset'ы Epic MCP и список навыков AgentSkillToolset, ничего не меняя на уровне»*.
+   - *Ожидаемо:* модель вызовет \`epic_mcp_list_toolsets\` / \`epic_mcp_read_skill\` **без запроса подтверждения** и покажет реальные toolset'ы UE 5.8. При передаче в \`epic_mcp_describe_toolset\` имени метода (например, \`PCGToolset.PCGToolset.CreateGraph\`) авто-фолбэк сразу опишет родительский toolset без лишней ошибки. При последующем запросе на изменение графа (например, добавление узла) программа запросит подтверждение перед \`epic_mcp_call_tool\`.
+11. **Тест переключателя каналов MCP (окно Windows + живой UE 5.8):**
+   - При открытом UE 5.8 проверьте в окне программы строку **«Каналы MCP»** под режимами: обе галочки **«Канал 1: Мост UE»** и **«Канал 2: Epic MCP»** не обрезаются при минимальном размере окна (\`820x620\`).
+   - Снимите галочку **«Канал 2: Epic MCP»** — статус сразу станет \`... | Epic MCP выкл\`, порт \`:8000\` перестанет опрашиваться, а в \`settings.json\` запишется \`"epic_mcp_enabled": false\`. В режиме **MCP** отправьте: *«Посмотри акторы на уровне»* — агент сработает только через Канал 1.
+   - Снимите галочку **«Канал 1: Мост UE»** и верните **«Канал 2: Epic MCP»** — статус покажет \`Мост выкл | Epic MCP :8000\`, в \`settings.json\` запишется \`"mcp_channel_bridge": false\`. Отправьте: *«Выведи список toolset'ов Epic MCP»* — сработает только Канал 2.
+   - Снимите обе галочки и перезапустите \`ai_agent.py\` — состояние галочек сохранится, в статусе будет \`Мост выкл | Epic MCP выкл\`, а в режиме **MCP** останутся доступны локальные \`project_*\` и чтение логов \`ue_get_output_log\` (\`Saved/Logs\`).
+   - Включите обе галочки и проверьте совместный запрос: *«Сделай скриншот вьюпорта через Канал 1 (\`ue_capture_viewport\`) и выведи список доступных навыков через Канал 2 (\`epic_mcp_read_skill\`), ничего не меняя»*. *(Из репозитория также доступен автотест \`python tests\\\\test_live_windows_ue58.py\`.)*
 
 ---
 
@@ -3625,12 +6323,13 @@ export function buildDesktopUserGuideMd(): string {
 - **Ошибка \`429 RESOURCE_EXHAUSTED\`:** превышен лимит запросов бесплатного ключа в минуту или в сутки. Подождите 1–2 минуты или выберите более лёгкий уровень мышления (\`Низкий\` / \`Средний\`).
 - **Сайт по ссылке не прочитался (403 или пусто):** сайт защищён от автоматического чтения или требует JavaScript. Скопируйте текст со страницы вручную или сделайте скриншот и вставьте в чат через \`Ctrl + V\`.
 - **«Закройте UnrealEditor.exe перед запуском сборки C++»:** сохраните всё и закройте окно редактора UE 5.8, затем снова нажмите **«Собрать UE 5.8»**.
-- **Мост UE не подключается при открытом редакторе:** нажмите **«Установить мост UE»** (убедитесь, что согласились включить \`PythonScriptPlugin\`), затем один раз перезапустите Unreal Editor.
+- **Мост UE не подключается или пишет «обновите мост для MCP» / «обновите и перезапустите UE»:** нажмите **«Установить мост UE»** (убедитесь, что согласились включить \`PythonScriptPlugin\`), затем один раз перезапустите Unreal Editor.
+- **Индикатор показывает \`Epic MCP нет :8000\`:** проверьте, что в **Edit → Plugins** в UE 5.8 включены **\`Unreal MCP\`**, **\`Toolset Registry\`** и нужные наборы (**\`All Toolsets\`**), а в \`settings.json\` задано \`"epic_mcp_enabled": true\` и \`"epic_mcp_url": "http://127.0.0.1:8000/mcp"\`.
 `;
   return guide.replace(/\r?\n/g, '\r\n');
 }
 
-export async function buildStandaloneDesktopAgentBundle(config: DesktopAgentConfig): Promise<{
+export async function buildStandaloneDesktopAgentBundle(config: Partial<DesktopAgentConfig> = {}): Promise<{
   fileName: string;
   bytes: Uint8Array;
   includedFiles: string[];
