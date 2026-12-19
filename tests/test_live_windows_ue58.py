@@ -18,7 +18,6 @@ import json
 import os
 from pathlib import Path
 import socketserver
-import subprocess
 import sys
 import tempfile
 import threading
@@ -29,45 +28,22 @@ def _load_agent_module():
     env_path = os.environ.get("UE_AI_AGENT_PY_PATH", "").strip()
     agent_dir = os.environ.get("UE_LIVE_AGENT_DIR", "").strip()
     repo_root = Path(__file__).resolve().parent.parent
-    cleanup_path: Path | None = None
-
     if env_path:
         agent_path = Path(env_path)
     elif agent_dir and (Path(agent_dir) / "ai_agent.py").is_file():
         agent_path = Path(agent_dir) / "ai_agent.py"
+    elif (repo_root / "src" / "python" / "ai_agent.py").is_file():
+        agent_path = repo_root / "src" / "python" / "ai_agent.py"
     elif (repo_root / "ai_agent.py").is_file():
         agent_path = repo_root / "ai_agent.py"
     else:
-        tmp = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8")
-        tmp_path = Path(tmp.name)
-        tmp.close()
-        res = subprocess.run(
-            [
-                "npx",
-                "--yes",
-                "tsx",
-                "-e",
-                "import { buildStandaloneAgentPy } from './src/utils/desktopAgentBundle.ts'; process.stdout.write(buildStandaloneAgentPy());",
-            ],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=True,
-        )
-        tmp_path.write_text(res.stdout, encoding="utf-8")
-        agent_path = tmp_path
-        cleanup_path = tmp_path
+        raise FileNotFoundError(f"Не найден ai_agent.py в {repo_root / 'src' / 'python' / 'ai_agent.py'}")
 
-    try:
-        spec = importlib.util.spec_from_file_location("ue_ai_agent_live_test", agent_path)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
-    finally:
-        if cleanup_path is not None:
-            cleanup_path.unlink(missing_ok=True)
+    spec = importlib.util.spec_from_file_location("ue_ai_agent_live_test", agent_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 agent = _load_agent_module()

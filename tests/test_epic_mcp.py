@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import socketserver
-import subprocess
 import sys
 import tempfile
 import threading
@@ -20,41 +19,18 @@ def _load_agent_module():
     repo_root = Path(__file__).resolve().parent.parent
     if env_path:
         agent_path = Path(env_path)
-        cleanup_path = None
+    elif (repo_root / "src" / "python" / "ai_agent.py").is_file():
+        agent_path = repo_root / "src" / "python" / "ai_agent.py"
     elif (repo_root / "ai_agent.py").is_file():
         agent_path = repo_root / "ai_agent.py"
-        cleanup_path = None
     else:
-        tmp = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8")
-        tmp_path = Path(tmp.name)
-        tmp.close()
-        res = subprocess.run(
-            [
-                "npx",
-                "--yes",
-                "tsx",
-                "-e",
-                "import { buildStandaloneAgentPy } from './src/utils/desktopAgentBundle.ts'; process.stdout.write(buildStandaloneAgentPy());",
-            ],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=True,
-        )
-        tmp_path.write_text(res.stdout, encoding="utf-8")
-        agent_path = tmp_path
-        cleanup_path = tmp_path
+        raise FileNotFoundError(f"Не найден ai_agent.py в {repo_root / 'src' / 'python' / 'ai_agent.py'}")
 
-    try:
-        spec = importlib.util.spec_from_file_location("ue_ai_agent_under_test", agent_path)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
-    finally:
-        if cleanup_path is not None:
-            cleanup_path.unlink(missing_ok=True)
+    spec = importlib.util.spec_from_file_location("ue_ai_agent_under_test", agent_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 agent = _load_agent_module()
@@ -1476,23 +1452,7 @@ class EpicMcpChannelTests(unittest.TestCase):
 
     def test_ue_bridge_on_slate_post_tick_batching(self):
         repo_root = Path(__file__).resolve().parent.parent
-        res = subprocess.run(
-            [
-                "npx",
-                "--yes",
-                "tsx",
-                "-e",
-                "import { buildUeEditorBridgePy } from './src/utils/ueBridgeBundle.ts'; process.stdout.write(buildUeEditorBridgePy());",
-            ],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=True,
-        )
-        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tmp:
-            bridge_path = Path(tmp.name)
-            tmp.write(res.stdout)
+        bridge_path = repo_root / "src" / "python" / "ue_editor_bridge.py"
 
         fake_unreal = type(sys)("unreal")
         fake_unreal.log = lambda *_a, **_kw: None
@@ -1568,7 +1528,6 @@ class EpicMcpChannelTests(unittest.TestCase):
                 sys.modules["unreal"] = orig_unreal
             else:
                 sys.modules.pop("unreal", None)
-            bridge_path.unlink(missing_ok=True)
 
 
 class OptimizationAndSecurityTests(unittest.TestCase):
@@ -1728,7 +1687,19 @@ class OptimizationAndSecurityTests(unittest.TestCase):
             self.assertFalse((proj / "Docs" / "New.md").exists())
 
     def test_keepalive_pool_parallel_threads_and_embedded_meta(self):
-        proto, rev = agent.get_embedded_bridge_meta()
+        if agent.UE_BRIDGE_PY_B64.startswith("__") and agent.UE_BRIDGE_PY_B64.endswith("__"):
+            repo_root = Path(__file__).resolve().parent.parent
+            bridge_bytes = (repo_root / "src" / "python" / "ue_editor_bridge.py").read_bytes()
+            orig_b64 = agent.UE_BRIDGE_PY_B64
+            agent.UE_BRIDGE_PY_B64 = agent.base64.b64encode(bridge_bytes).decode("ascii")
+            agent.get_embedded_bridge_meta.cache_clear()
+            try:
+                proto, rev = agent.get_embedded_bridge_meta()
+            finally:
+                agent.UE_BRIDGE_PY_B64 = orig_b64
+                agent.get_embedded_bridge_meta.cache_clear()
+        else:
+            proto, rev = agent.get_embedded_bridge_meta()
         self.assertGreaterEqual(proto, 2)
         self.assertGreaterEqual(rev, 6)
 
@@ -1762,23 +1733,7 @@ class OptimizationAndSecurityTests(unittest.TestCase):
 
     def test_ue_bridge_actor_to_dict_token_cache_and_tail_log(self):
         repo_root = Path(__file__).resolve().parent.parent
-        res = subprocess.run(
-            [
-                "npx",
-                "--yes",
-                "tsx",
-                "-e",
-                "import { buildUeEditorBridgePy } from './src/utils/ueBridgeBundle.ts'; process.stdout.write(buildUeEditorBridgePy());",
-            ],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=True,
-        )
-        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tmp:
-            bridge_path = Path(tmp.name)
-            tmp.write(res.stdout)
+        bridge_path = repo_root / "src" / "python" / "ue_editor_bridge.py"
 
         class FakeActorComponent:
             pass
@@ -1882,7 +1837,6 @@ class OptimizationAndSecurityTests(unittest.TestCase):
                 sys.modules["unreal"] = orig_unreal
             else:
                 sys.modules.pop("unreal", None)
-            bridge_path.unlink(missing_ok=True)
 
     def test_probe_epic_mcp_status_prefers_ipv4_for_localhost(self):
         attempts: list[tuple[str, int, float]] = []
@@ -1968,6 +1922,56 @@ class OptimizationAndSecurityTests(unittest.TestCase):
             t_pool.request("POST", "http://127.0.0.1:8123/test", body=b"{}", timeout=2.0)
         self.assertEqual(calls["count"], 1)
 
+        # 2b. ConnectionResetError on reused connection retries once with a fresh connection
+        reset_calls = {"reused": 0, "fresh": 0}
+
+        class ResetOnceConn:
+            sock = object()
+            timeout = 10.0
+
+            def request(self, *_a, **_kw):
+                reset_calls["reused"] += 1
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+            def close(self):
+                pass
+
+        class OkResp:
+            status = 200
+            will_close = False
+
+            def getheaders(self):
+                return [("Content-Type", "application/json")]
+
+            def read(self):
+                return b'{"ok":true}'
+
+        class FreshOkConn:
+            sock = object()
+            timeout = 10.0
+
+            def request(self, *_a, **_kw):
+                reset_calls["fresh"] += 1
+
+            def getresponse(self):
+                return OkResp()
+
+            def close(self):
+                pass
+
+        r_pool = agent._HttpKeepAlivePool(max_idle_per_host=2, max_buckets=4, max_idle_age=45.0)
+        r_pool._open_conn = lambda *_a, **_kw: FreshOkConn()  # type: ignore[assignment]
+        r_bucket = r_pool._get_bucket(("http", "127.0.0.1", 8124))
+        with r_bucket["lock"]:
+            r_bucket["conns"].append((ResetOnceConn(), agent.time.monotonic()))
+        st_retry, _hdrs_retry, raw_retry = r_pool.request(
+            "POST", "http://127.0.0.1:8124/test", body=b"{}", timeout=2.0
+        )
+        self.assertEqual(st_retry, 200)
+        self.assertEqual(raw_retry, b'{"ok":true}')
+        self.assertEqual(reset_calls, {"reused": 1, "fresh": 1})
+        r_pool.clear()
+
         # 3. SSE streaming aggregates non-thought text and invokes progress callback
         sse_events = [
             {"candidates": [{"content": {"parts": [{"text": "thinking step", "thought": True}]}}]},
@@ -1980,6 +1984,9 @@ class OptimizationAndSecurityTests(unittest.TestCase):
                 return
 
             def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 0:
+                    _ = self.rfile.read(length)
                 payload = "".join(f"data: {json.dumps(ev)}\n\n" for ev in sse_events).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -2009,6 +2016,37 @@ class OptimizationAndSecurityTests(unittest.TestCase):
             s_pool.clear()
             srv.shutdown()
             srv.server_close()
+
+    def test_unsubstituted_embedded_placeholder_raises_clear_error(self):
+        with self.assertRaises(RuntimeError) as ctx_direct:
+            agent._decode_embedded_b64("__UE_BRIDGE_PY_B64__", "UE_BRIDGE_PY_B64")
+        self.assertIn("соберите архив", str(ctx_direct.exception))
+
+        orig_bridge = agent.UE_BRIDGE_PY_B64
+        orig_init = agent.INIT_UNREAL_PY_B64
+        agent.UE_BRIDGE_PY_B64 = "__UE_BRIDGE_PY_B64__"
+        agent.INIT_UNREAL_PY_B64 = "__INIT_UNREAL_PY_B64__"
+        agent.get_embedded_bridge_meta.cache_clear()
+        try:
+            with self.assertRaises(RuntimeError) as ctx_meta:
+                agent.get_embedded_bridge_meta()
+            self.assertIn("соберите архив", str(ctx_meta.exception))
+
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                proj = base / "Proj"
+                proj.mkdir()
+                with self.assertRaises(RuntimeError) as ctx_install:
+                    agent.install_ue_bridge(proj, base)
+                self.assertIn("соберите архив", str(ctx_install.exception))
+
+                with self.assertRaises(RuntimeError) as ctx_gui:
+                    agent.launch_gui(base)
+                self.assertIn("соберите архив", str(ctx_gui.exception))
+        finally:
+            agent.UE_BRIDGE_PY_B64 = orig_bridge
+            agent.INIT_UNREAL_PY_B64 = orig_init
+            agent.get_embedded_bridge_meta.cache_clear()
 
 
 if __name__ == "__main__":

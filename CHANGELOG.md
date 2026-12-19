@@ -49,6 +49,8 @@
 - **Установка зависимостей через `npm`:** удалена устаревшая `devDependency` `esbuild ^0.25.0` (конфликтовавшая с Vite 8), добавлены `packageManager` и `engines` (`node >=22`), скрипт `clean` исправлен на `rm -rf dist`, `bun.lock` заменён на `package-lock.json`.
 - **Скрипты тестов и CI:** добавлены `npm test`, `npm run test:py` и `npm run check` в `package.json`, живой `tests/test_live_windows_ue58.py` исключён из обычного прогона в `desktopAgentBundle.test.ts`, настроен `.github/workflows/ci.yml` (Node 22 + Python 3.12 + `pyflakes`).
 - **Очистка репозитория и метаданных:** удалена неиспользуемая папка `public/assets/aistudio/` (~1.9 МБ) и лишний плагин `copy-unbundled-src-assets` из `vite.config.ts`, обновлены `name` и `description` в `metadata.json`.
+- **Вынос Python в `src/python/` и Vitest:** исходники `ai_agent.py`, `ue_editor_bridge.py` и `init_unreal.py` вынесены из TS-строк в `src/python/*.py` с подключением через `?raw`; в `src/python/ai_agent.py` вместо сгенерированного Base64 используются заглушки `__UE_BRIDGE_PY_B64__` и `__INIT_UNREAL_PY_B64__` (подставляются при сборке в `buildStandaloneAgentPy()`, при запуске из исходников выдаётся понятная ошибка), TS-тесты переведены на `vitest`.
+- **Стабильность тестов, `pyflakes` и `bandit` в CI:** в `SseHandler.do_POST` (`tests/test_epic_mcp.py`) добавлено чтение `Content-Length` байт перед ответом (устранена гонка `ConnectionResetError`) и проверка повтора при `ConnectionResetError` на повторно используемом соединении; удалены неиспользуемые `import sys`, `nonlocal use_transaction` и переименован `attrs` → `_attrs`; в `.github/workflows/ci.yml` добавлены установка `pyflakes`/`bandit` и информационный прогон `bandit` (до T8).
 
 ---
 

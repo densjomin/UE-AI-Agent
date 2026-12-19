@@ -39,12 +39,14 @@ jobs:
       - name: Run Python unit tests
         run: npm run test:py
 
-      - name: Install pyflakes
-        run: python -m pip install --upgrade pip pyflakes
+      - name: Install pyflakes and bandit
+        run: python -m pip install --upgrade pip pyflakes bandit
 
-      - name: Extract and check Python files
+      - name: Check Python syntax and pyflakes
         run: |
-          mkdir -p /tmp/ci-python
-          npx tsx -e "import fs from 'node:fs'; import { buildStandaloneAgentPy } from './src/utils/desktopAgentBundle.ts'; import { buildInitUnrealPy, buildUeEditorBridgePy } from './src/utils/ueBridgeBundle.ts'; fs.writeFileSync('/tmp/ci-python/ai_agent.py', buildStandaloneAgentPy(), 'utf8'); fs.writeFileSync('/tmp/ci-python/ue_editor_bridge.py', buildUeEditorBridgePy(), 'utf8'); fs.writeFileSync('/tmp/ci-python/init_unreal.py', buildInitUnrealPy(), 'utf8');"
-          python -m py_compile /tmp/ci-python/ai_agent.py /tmp/ci-python/ue_editor_bridge.py /tmp/ci-python/init_unreal.py
-          python -m pyflakes /tmp/ci-python/ai_agent.py /tmp/ci-python/ue_editor_bridge.py /tmp/ci-python/init_unreal.py
+          python -m py_compile src/python/ai_agent.py src/python/ue_editor_bridge.py src/python/init_unreal.py
+          python -m pyflakes src/python/ai_agent.py src/python/ue_editor_bridge.py src/python/init_unreal.py
+
+      - name: Run bandit security scan (informational until T8)
+        continue-on-error: true
+        run: python -m bandit -q src/python/ai_agent.py src/python/ue_editor_bridge.py src/python/init_unreal.py

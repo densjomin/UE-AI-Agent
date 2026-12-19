@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import { test } from 'vitest';
 import JSZip from 'jszip';
 import {
   APP_VERSION,
@@ -197,4 +197,53 @@ test('Python Epic Unreal MCP unittest suite passes against generated ai_agent.py
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+}, 60_000);
+
+test('Built archive substitutes placeholders cleanly, decodes to bridge/init scripts, and matches source template', async () => {
+  const srcAgentPy = fs.readFileSync(path.resolve(process.cwd(), 'src/python/ai_agent.py'), 'utf8');
+  const srcBridgePy = fs.readFileSync(path.resolve(process.cwd(), 'src/python/ue_editor_bridge.py'), 'utf8');
+  const srcInitPy = fs.readFileSync(path.resolve(process.cwd(), 'src/python/init_unreal.py'), 'utf8');
+
+  // Source template keeps placeholders and must not store large generated Base64 lines.
+  assert.ok(srcAgentPy.includes('UE_BRIDGE_PY_B64 = "__UE_BRIDGE_PY_B64__"'));
+  assert.ok(srcAgentPy.includes('INIT_UNREAL_PY_B64 = "__INIT_UNREAL_PY_B64__"'));
+  for (const [label, content] of [
+    ['ai_agent.py', srcAgentPy],
+    ['ue_editor_bridge.py', srcBridgePy],
+    ['init_unreal.py', srcInitPy],
+  ] as const) {
+    const maxLineLen = Math.max(...content.split(/\r?\n/).map((line) => line.length));
+    assert.ok(maxLineLen <= 2000, `Unexpected generated/long line (${maxLineLen} chars) in src/python/${label}`);
+  }
+
+  assert.equal(buildUeEditorBridgePy(), srcBridgePy);
+  assert.equal(buildInitUnrealPy(), srcInitPy);
+
+  const bundle = await buildStandaloneDesktopAgentBundle();
+  const zip = await JSZip.loadAsync(bundle.bytes);
+  const zipAgentPy = await zip.file('ai_agent.py')!.async('string');
+  const zipBridgePy = await zip.file('ue_editor_bridge.py')!.async('string');
+
+  // Archived files match build*Py() outputs.
+  assert.equal(zipAgentPy, buildStandaloneAgentPy());
+  assert.equal(zipBridgePy, buildUeEditorBridgePy());
+
+  // 1. No unsubstituted __..._B64__ placeholders remain in archived ai_agent.py.
+  assert.ok(!/__[A-Z0-9_]+_B64__/.test(zipAgentPy), 'Unsubstituted placeholder found in archived ai_agent.py');
+
+  // 2. Decoded constants in archived ai_agent.py equal ue_editor_bridge.py and init_unreal.py.
+  const bridgeB64Match = zipAgentPy.match(/^UE_BRIDGE_PY_B64 = "([^"]+)"/m);
+  const initB64Match = zipAgentPy.match(/^INIT_UNREAL_PY_B64 = "([^"]+)"/m);
+  assert.ok(bridgeB64Match, 'UE_BRIDGE_PY_B64 constant must exist in archived ai_agent.py');
+  assert.ok(initB64Match, 'INIT_UNREAL_PY_B64 constant must exist in archived ai_agent.py');
+  assert.equal(Buffer.from(bridgeB64Match[1], 'base64').toString('utf8'), zipBridgePy);
+  assert.equal(Buffer.from(initB64Match[1], 'base64').toString('utf8'), srcInitPy);
+
+  // 3. Archived ai_agent.py equals src/python/ai_agent.py with only the two placeholders substituted.
+  const expectedFromTemplate = srcAgentPy
+    .replace('UE_BRIDGE_PY_B64 = "__UE_BRIDGE_PY_B64__"', `UE_BRIDGE_PY_B64 = "${bridgeB64Match[1]}"`)
+    .replace('INIT_UNREAL_PY_B64 = "__INIT_UNREAL_PY_B64__"', `INIT_UNREAL_PY_B64 = "${initB64Match[1]}"`);
+  assert.equal(zipAgentPy, expectedFromTemplate);
 });
+
+
