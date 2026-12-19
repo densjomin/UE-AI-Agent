@@ -2048,6 +2048,13 @@ class OptimizationAndSecurityTests(unittest.TestCase):
             agent.INIT_UNREAL_PY_B64 = orig_init
             agent.get_embedded_bridge_meta.cache_clear()
 
+    def test_app_version_placeholder_resolves_to_dev_from_source(self):
+        self.assertEqual(agent._resolve_app_version("__APP_VERSION__"), "dev")
+        self.assertEqual(agent._resolve_app_version(""), "dev")
+        self.assertEqual(agent._resolve_app_version("1.3.1"), "1.3.1")
+        if not os.environ.get("UE_AI_AGENT_PY_PATH", "").strip():
+            self.assertEqual(agent.APP_VERSION, "dev")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -105,17 +105,14 @@ export function buildStandaloneAgentPy(): string {
   const initB64 = encodeUtf8Base64(buildInitUnrealPy());
   let versionReplaced = false;
   const out = agentTemplate
-    .replace(/^APP_VERSION = "[^"]*"/m, () => {
+    .replace(/^APP_VERSION = "__APP_VERSION__"/m, () => {
       versionReplaced = true;
       return `APP_VERSION = "${APP_VERSION}"`;
     })
     .replace(/^UE_BRIDGE_PY_B64 = "__UE_BRIDGE_PY_B64__"/m, `UE_BRIDGE_PY_B64 = "${bridgeB64}"`)
     .replace(/^INIT_UNREAL_PY_B64 = "__INIT_UNREAL_PY_B64__"/m, `INIT_UNREAL_PY_B64 = "${initB64}"`);
-  if (!versionReplaced) {
-    throw new Error('Failed to locate APP_VERSION constant in ai_agent.py.');
-  }
-  if (/__[A-Z0-9_]+_B64__/.test(out)) {
-    throw new Error('Failed to substitute embedded script placeholders in ai_agent.py.');
+  if (!versionReplaced || /__APP_VERSION__|__[A-Z0-9_]+_B64__/.test(out)) {
+    throw new Error('Failed to substitute embedded placeholders in ai_agent.py.');
   }
   return out;
 }

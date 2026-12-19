@@ -204,7 +204,9 @@ test('Built archive substitutes placeholders cleanly, decodes to bridge/init scr
   const srcBridgePy = fs.readFileSync(path.resolve(process.cwd(), 'src/python/ue_editor_bridge.py'), 'utf8');
   const srcInitPy = fs.readFileSync(path.resolve(process.cwd(), 'src/python/init_unreal.py'), 'utf8');
 
-  // Source template keeps placeholders and must not store large generated Base64 lines.
+  // Source template keeps placeholders and must not store hardcoded version or large generated Base64 lines.
+  assert.ok(srcAgentPy.includes('APP_VERSION = "__APP_VERSION__"'));
+  assert.ok(!/APP_VERSION\s*=.*\d+\.\d+\.\d+/.test(srcAgentPy));
   assert.ok(srcAgentPy.includes('UE_BRIDGE_PY_B64 = "__UE_BRIDGE_PY_B64__"'));
   assert.ok(srcAgentPy.includes('INIT_UNREAL_PY_B64 = "__INIT_UNREAL_PY_B64__"'));
   for (const [label, content] of [
@@ -228,8 +230,8 @@ test('Built archive substitutes placeholders cleanly, decodes to bridge/init scr
   assert.equal(zipAgentPy, buildStandaloneAgentPy());
   assert.equal(zipBridgePy, buildUeEditorBridgePy());
 
-  // 1. No unsubstituted __..._B64__ placeholders remain in archived ai_agent.py.
-  assert.ok(!/__[A-Z0-9_]+_B64__/.test(zipAgentPy), 'Unsubstituted placeholder found in archived ai_agent.py');
+  // 1. No unsubstituted __APP_VERSION__ or __..._B64__ placeholders remain in archived ai_agent.py.
+  assert.ok(!/__APP_VERSION__|__[A-Z0-9_]+_B64__/.test(zipAgentPy), 'Unsubstituted placeholder found in archived ai_agent.py');
 
   // 2. Decoded constants in archived ai_agent.py equal ue_editor_bridge.py and init_unreal.py.
   const bridgeB64Match = zipAgentPy.match(/^UE_BRIDGE_PY_B64 = "([^"]+)"/m);
@@ -241,18 +243,25 @@ test('Built archive substitutes placeholders cleanly, decodes to bridge/init scr
 
   // 3. Archived ai_agent.py equals src/python/ai_agent.py with only the version and script placeholders substituted.
   const expectedFromTemplate = srcAgentPy
-    .replace(/^APP_VERSION = "[^"]*"/m, `APP_VERSION = "${APP_VERSION}"`)
+    .replace('APP_VERSION = "__APP_VERSION__"', `APP_VERSION = "${APP_VERSION}"`)
     .replace('UE_BRIDGE_PY_B64 = "__UE_BRIDGE_PY_B64__"', `UE_BRIDGE_PY_B64 = "${bridgeB64Match[1]}"`)
     .replace('INIT_UNREAL_PY_B64 = "__INIT_UNREAL_PY_B64__"', `INIT_UNREAL_PY_B64 = "${initB64Match[1]}"`);
   assert.equal(zipAgentPy, expectedFromTemplate);
 });
 
-test('Archived settings.json, ai_agent.py, and ИНСТРУКЦИЯ.md versions match package.json', async () => {
+test('Archived settings.json, ai_agent.py, and ИНСТРУКЦИЯ.md versions match package.json and source ai_agent.py has no semver', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
     version: string;
   };
   assert.ok(pkg.version, 'package.json must define version');
   assert.equal(APP_VERSION, pkg.version);
+
+  const srcAgentPy = fs.readFileSync(path.resolve(process.cwd(), 'src/python/ai_agent.py'), 'utf8');
+  assert.ok(
+    !/APP_VERSION\s*=.*\d+\.\d+\.\d+/.test(srcAgentPy),
+    'src/python/ai_agent.py must not hardcode a semver in APP_VERSION assignment'
+  );
+  assert.ok(srcAgentPy.includes('APP_VERSION = "__APP_VERSION__"'));
 
   const bundle = await buildStandaloneDesktopAgentBundle();
   const zip = await JSZip.loadAsync(bundle.bytes);

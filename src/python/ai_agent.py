@@ -32,7 +32,15 @@ import webbrowser
 import xml.etree.ElementTree as ET
 import zipfile
 
-APP_VERSION = "1.3.1"
+def _resolve_app_version(raw: str) -> str:
+    clean = str(raw or "").strip()
+    if not clean or (clean.startswith("__") and clean.endswith("__")):
+        return "dev"
+    return clean
+
+
+APP_VERSION = "__APP_VERSION__"
+APP_VERSION = _resolve_app_version(APP_VERSION)
 CONFIG_FILE = "settings.json"
 ENV_FILE = ".env"
 META_DIR = "_AIAgent"
