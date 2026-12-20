@@ -200,6 +200,30 @@ def mask_secrets(
     return out
 
 
+def _safe_obj_text(obj, prefer_repr: bool = False) -> str:
+    try:
+        return repr(obj) if prefer_repr else str(obj)
+    except Exception:
+        try:
+            return str(obj) if prefer_repr else repr(obj)
+        except Exception as exc:
+            return f"<{type(obj).__name__}: {type(exc).__name__}>"
+
+
+def _safe_fallback_log_message(record: logging.LogRecord, mask_fn) -> str:
+    msg_text = _safe_obj_text(getattr(record, "msg", ""), prefer_repr=False)
+    args = getattr(record, "args", None)
+    if args:
+        args_text = _safe_obj_text(args, prefer_repr=True)
+        raw = f"[ошибка форматирования лога] {msg_text} | args={args_text}"
+    else:
+        raw = f"[ошибка форматирования лога] {msg_text}"
+    try:
+        return str(mask_fn(raw))
+    except Exception:
+        return "[ошибка форматирования лога]"
+
+
 class MaskingFilter(logging.Filter):
     """Фильтр логирования: добавляет request_id и маскирует секреты и домашний путь."""
 
@@ -241,14 +265,27 @@ class MaskingFilter(logging.Filter):
         )
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if not getattr(record, "request_id", None):
-            record.request_id = get_request_id()
-        record.msg = self.mask_text(record.getMessage())
-        record.args = ()
-        if isinstance(record.exc_text, str):
-            record.exc_text = self.mask_text(record.exc_text)
-        if isinstance(record.stack_info, str):
-            record.stack_info = self.mask_text(record.stack_info)
+        try:
+            if not getattr(record, "request_id", None):
+                record.request_id = get_request_id()
+            try:
+                formatted = record.getMessage()
+                record.msg = self.mask_text(formatted)
+                record.args = ()
+            except Exception:
+                record.msg = _safe_fallback_log_message(record, self.mask_text)
+                record.args = ()
+            if isinstance(record.exc_text, str):
+                record.exc_text = self.mask_text(record.exc_text)
+            if isinstance(record.stack_info, str):
+                record.stack_info = self.mask_text(record.stack_info)
+        except Exception:
+            try:
+                record.msg = _safe_fallback_log_message(record, self.mask_text)
+                record.args = ()
+            except Exception:
+                record.msg = "[ошибка форматирования лога]"
+                record.args = ()
         return True
 
 
@@ -258,15 +295,28 @@ class _MaskingFormatter(logging.Formatter):
         self._mask_fn = mask_fn
 
     def _apply_mask(self, text: str) -> str:
-        return self._mask_fn(text) if self._mask_fn is not None else mask_secrets(text)
+        try:
+            return self._mask_fn(text) if self._mask_fn is not None else mask_secrets(text)
+        except Exception:
+            return mask_api_key(str(text or ""))
 
     def formatException(self, ei) -> str:
-        return self._apply_mask(super().formatException(ei))
+        try:
+            return self._apply_mask(super().formatException(ei))
+        except Exception as exc:
+            return self._apply_mask(f"[ошибка форматирования лога] {type(exc).__name__}")
 
     def format(self, record: logging.LogRecord) -> str:
-        if not getattr(record, "request_id", None):
-            record.request_id = get_request_id()
-        return self._apply_mask(super().format(record))
+        try:
+            if not getattr(record, "request_id", None):
+                record.request_id = get_request_id()
+            return self._apply_mask(super().format(record))
+        except Exception:
+            fallback = _safe_fallback_log_message(record, self._apply_mask)
+            req_id = getattr(record, "request_id", None) or "-"
+            lvl = getattr(record, "levelname", "ERROR")
+            name = getattr(record, "name", "ue_ai_agent")
+            return self._apply_mask(f"{lvl} [{req_id}] {name}: {fallback}")
 
 
 class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):

@@ -2644,6 +2644,96 @@ class LoggingInfrastructureTests(unittest.TestCase):
                     self.assertNotIn("CachedHome", rec.msg)
                 self.assertEqual(home_mock.call_count, 1)
 
+    def test_malformed_log_calls_never_raise_and_mask_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_file = root / "malformed_agent.log"
+            api_secret = "AIzaSyMalformedSecret987654"
+            bridge_secret = "bridge-malformed-token-77"
+            handle_errors: list[logging.LogRecord] = []
+
+            class _SpyRotatingHandler(agent._SafeRotatingFileHandler):
+                def handleError(self, record):  # noqa: N802
+                    handle_errors.append(record)
+
+            class _BadStr:
+                def __str__(self):
+                    raise RuntimeError(f"boom __str__ {api_secret}")
+
+                def __repr__(self):
+                    return f"_BadStr(token={bridge_secret}, key={api_secret})"
+
+            flt = agent.MaskingFilter(bridge_token=bridge_secret, home_dir=root / "home")
+            fmt = agent._MaskingFormatter(agent.LOG_FORMAT, mask_fn=flt.mask_text)
+            handler = _SpyRotatingHandler(
+                str(log_file),
+                maxBytes=agent.LOG_MAX_BYTES,
+                backupCount=agent.LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            handler.setLevel(logging.INFO)
+            handler.addFilter(flt)
+            handler.setFormatter(fmt)
+
+            for old_h in list(agent.logger.handlers):
+                agent.logger.removeHandler(old_h)
+                with agent.contextlib.suppress(OSError, ValueError):
+                    old_h.close()
+            agent.logger.setLevel(logging.INFO)
+            agent.logger.propagate = False
+            agent.logger.addHandler(handler)
+
+            try:
+                # 1. Не хватает аргументов (TypeError)
+                agent.logger.info(f"need two %s and %s key={api_secret}", bridge_secret)
+                # 2. Неверный тип для %d (TypeError)
+                agent.logger.info("count=%d secret=%s", "x", api_secret)
+                # 3. Лишний аргумент без плейсхолдеров (TypeError)
+                agent.logger.info(f"no placeholders Bearer {bridge_secret}", api_secret)
+                # 4. Отсутствующий ключ словаря (KeyError)
+                agent.logger.info("%(a)s", {"b": 1, "secret": api_secret, "token": bridge_secret})
+                # 5. Падающий __str__ у аргумента и у самого msg
+                agent.logger.info("bad obj=%s", _BadStr())
+                agent.logger.info(_BadStr())
+                handler.flush()
+            finally:
+                agent.logger.removeHandler(handler)
+                handler.close()
+
+            self.assertEqual(handle_errors, [])
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 6)
+            for line in lines:
+                self.assertIn("[ошибка форматирования лога]", line)
+                self.assertNotIn(api_secret, line)
+                self.assertNotIn(bridge_secret, line)
+
+            # Прямая устойчивость _MaskingFormatter.format / formatException (без фильтра)
+            bad_rec = logging.LogRecord(
+                "ue_ai_agent",
+                logging.ERROR,
+                __file__,
+                1,
+                "need two %s and %s",
+                (api_secret,),
+                None,
+            )
+            formatted_line = fmt.format(bad_rec)
+            self.assertIn("[ошибка форматирования лога]", formatted_line)
+            self.assertNotIn(api_secret, formatted_line)
+
+            class _BadExc(Exception):
+                def __str__(self):
+                    raise RuntimeError(f"exc __str__ failed {api_secret}")
+
+            try:
+                raise _BadExc("secret inside exc")
+            except _BadExc:
+                import sys
+
+                tb_text = fmt.formatException(sys.exc_info())
+                self.assertNotIn(api_secret, tb_text)
+
     def test_request_id_contextvar_and_copy_context_thread(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_dir = Path(tmp) / "logs"
