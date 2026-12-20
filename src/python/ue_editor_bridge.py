@@ -41,6 +41,54 @@ _TASK_QUEUE: queue.SimpleQueue = queue.SimpleQueue()
 _TICK_STATE: dict = {"in_step": False, "stopped": False, "handle": None}
 _SERVER_STATE: dict = {"server": None, "thread": None, "port": None, "project_root": None}
 _INIT_LOCK = threading.Lock()
+_LOG_ONCE_LOCK = threading.Lock()
+_LOG_ONCE_COUNTS: dict[str, int] = {}
+_BEARER_MASK_RE = re.compile(r"(Bearer\s+)\S+", re.I)
+_GEMINI_KEY_MASK_RE = re.compile(r"AIza[0-9A-Za-z_-]{8,}")
+
+
+def _mask_bridge_secrets(text: str, extra_secret: str = "") -> str:
+    out = _BEARER_MASK_RE.sub(r"\1***", str(text or ""))
+    out = _GEMINI_KEY_MASK_RE.sub("AIza***", out)
+    if extra_secret and len(extra_secret) >= 4:
+        out = out.replace(extra_secret, "***")
+    return out
+
+
+def _log(level: str, msg: str) -> None:
+    clean = _mask_bridge_secrets(str(msg or ""))
+    line = clean if clean.startswith("[UE AI Agent]") else f"[UE AI Agent] {clean}"
+    lvl = (level or "info").lower()
+    logged = False
+    try:
+        import unreal
+        if lvl == "error" and hasattr(unreal, "log_error"):
+            unreal.log_error(line)
+            logged = True
+        elif lvl == "warning" and hasattr(unreal, "log_warning"):
+            unreal.log_warning(line)
+            logged = True
+        elif hasattr(unreal, "log"):
+            unreal.log(line)
+            logged = True
+    except ImportError:
+        logged = False
+    except Exception as exc:
+        line = f"{line} (unreal log failed: {type(exc).__name__})"
+        logged = False
+    if not logged:
+        with contextlib.suppress(OSError):
+            # Вывод в stderr может быть недоступен в процессе без консоли.
+            sys.stderr.write(f"{line}\n")
+
+
+def _log_once(key: str, level: str, msg: str, repeat_every: int = 50) -> None:
+    with _LOG_ONCE_LOCK:
+        cnt = _LOG_ONCE_COUNTS.get(key, 0) + 1
+        _LOG_ONCE_COUNTS[key] = cnt
+    if cnt == 1 or (repeat_every > 0 and cnt % repeat_every == 0):
+        suffix = f" (x{cnt})" if cnt > 1 else ""
+        _log(level, f"{msg}{suffix}")
 
 
 def _detect_project_root() -> Path:
@@ -52,8 +100,14 @@ def _detect_project_root() -> Path:
         proj_dir = unreal.Paths.project_dir()
         if proj_dir:
             return Path(proj_dir).expanduser().resolve()
-    except Exception:
-        pass
+    except ImportError:
+        _log_once(
+            "detect_project_root_no_unreal",
+            "info",
+            "Модуль unreal недоступен при определении корня проекта, использован путь файла.",
+        )
+    except Exception as exc:
+        _log("warning", f"detect_project_root fallback ({type(exc).__name__})")
     here = Path(__file__).resolve()
     if here.parent.name.lower() == "python" and here.parent.parent.name.lower() == "content":
         return here.parent.parent.parent.resolve()
@@ -131,7 +185,12 @@ def _read_bridge_config(project_root: Path) -> dict:
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
         parsed = data if isinstance(data, dict) else {}
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+        _log_once(
+            f"read_bridge_config:{type(exc).__name__}",
+            "warning",
+            f"Ошибка чтения bridge_config.json ({type(exc).__name__})",
+        )
         return {}
     with _BRIDGE_FILE_CACHE_LOCK:
         _BRIDGE_CFG_CACHE[key] = (sig, dict(parsed))
@@ -159,7 +218,12 @@ def _read_token_from_env_file(env_path: Path) -> str:
             if k.strip() == "UE_BRIDGE_TOKEN":
                 token = v.strip().strip('"').strip("'")
                 break
-    except Exception:
+    except (OSError, UnicodeError, ValueError) as exc:
+        _log_once(
+            f"read_token_env:{type(exc).__name__}",
+            "warning",
+            f"Ошибка чтения токена моста из .env ({type(exc).__name__})",
+        )
         return ""
     with _BRIDGE_FILE_CACHE_LOCK:
         _TOKEN_ENV_CACHE[key] = (sig, token)
@@ -1660,7 +1724,8 @@ def _wait_and_collect_screenshot(project_root: Path, cap: dict, timeout_sec: flo
         )
 
     raw = found_path.read_bytes()
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(OSError):
+        # Временный файл скриншота уже прочитан; ошибка удаления некритична.
         found_path.unlink(missing_ok=True)
     if len(raw) > MAX_SCREENSHOT_BYTES:
         raise ValueError(f"Скриншот слишком большой ({len(raw)} байт); уменьшите width/height.")
@@ -1736,7 +1801,12 @@ def _exec_task_in_editor_thread(project_root: Path, task: dict) -> dict:
             try:
                 import unreal
                 tx_cls = getattr(unreal, "ScopedEditorTransaction", None)
-            except Exception:
+            except Exception as exc:
+                _log_once(
+                    "scoped_tx_unavailable",
+                    "warning",
+                    f"ScopedEditorTransaction недоступна ({type(exc).__name__})",
+                )
                 tx_cls = None
 
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
@@ -1754,7 +1824,8 @@ def _exec_task_in_editor_thread(project_root: Path, task: dict) -> dict:
             "data": payload_data,
             "error": None,
         }
-    except Exception:
+    except Exception as exc:
+        task["_error_type"] = type(exc).__name__
         return {
             "ok": False,
             "duration_ms": int((time.time() - started) * 1000),
@@ -1785,7 +1856,12 @@ def on_slate_post_tick(_delta_time: float = 0.0) -> None:
                 break
             try:
                 task["result"] = _exec_task_in_editor_thread(proj_root, task)
-            except Exception:
+            except Exception as exc:
+                task["_error_type"] = type(exc).__name__
+                _log(
+                    "warning",
+                    f"req={task.get('request_id') or '-'} сбой задачи в тик-обработчике ({type(exc).__name__})",
+                )
                 task["result"] = {
                     "ok": False,
                     "duration_ms": 0,
@@ -1805,6 +1881,8 @@ def on_slate_post_tick(_delta_time: float = 0.0) -> None:
                 break
             if (time.monotonic() - batch_started) >= TICK_BATCH_BUDGET_SEC:
                 break
+    except Exception as exc:
+        _log("error", f"сбой цикла on_slate_post_tick ({type(exc).__name__})")
     finally:
         _TICK_STATE["in_step"] = False
 
@@ -1825,18 +1903,28 @@ def _make_handler(project_root: Path):
             self.end_headers()
             self.wfile.write(body)
 
-        def _check_auth(self) -> bool:
+        def _get_request_id(self) -> str:
+            raw = str(self.headers.get("X-Request-Id") or "").strip()
+            if not raw:
+                return "-"
+            cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw)[:48]
+            return cleaned or "-"
+
+        def _check_auth(self, req_id: str = "-") -> bool:
             expected = load_bridge_token(project_root)
             if not expected:
+                _log_once("auth_no_token", "warning", f"req={req_id} auth_rejected: UE_BRIDGE_TOKEN не настроен")
                 self._send_json(503, {"ok": False, "error": "UE_BRIDGE_TOKEN не настроен."})
                 return False
             auth_hdr = self.headers.get("Authorization", "")
             prefix = "Bearer "
             if not auth_hdr.startswith(prefix):
+                _log_once("auth_missing_bearer", "warning", f"req={req_id} auth_rejected: отсутствует Bearer-токен")
                 self._send_json(401, {"ok": False, "error": "Требуется заголовок Authorization: Bearer <token>."})
                 return False
             token = auth_hdr[len(prefix):].strip()
             if not hmac.compare_digest(token, expected):
+                _log_once("auth_invalid_token", "warning", f"req={req_id} auth_rejected: неверный токен")
                 self._send_json(403, {"ok": False, "error": "Неверный токен UE_BRIDGE_TOKEN."})
                 return False
             return True
@@ -1856,9 +1944,11 @@ def _make_handler(project_root: Path):
             return data
 
         def do_GET(self) -> None:
-            if not self._check_auth():
+            req_id = self._get_request_id()
+            if not self._check_auth(req_id):
                 return
             if self.path == "/health":
+                _log_once("bridge_health_ok", "info", f"req={req_id} GET /health ok")
                 self._send_json(
                     200,
                     {
@@ -1887,33 +1977,46 @@ def _make_handler(project_root: Path):
             self._send_json(404, {"ok": False, "error": "Маршрут не найден."})
 
         def do_POST(self) -> None:
-            if not self._check_auth():
+            req_started = time.perf_counter()
+            req_id = self._get_request_id()
+            if not self._check_auth(req_id):
                 return
             try:
                 body = self._read_json_body()
             except Exception as exc:
+                _log_once(
+                    f"bad_json_body:{type(exc).__name__}",
+                    "warning",
+                    f"req={req_id} path={self.path} bad_body ({type(exc).__name__})",
+                )
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
 
             timeout = float(body.get("timeout") or DEFAULT_TASK_TIMEOUT)
             timeout = max(5.0, min(timeout, 900.0))
+            action_label = self.path.lstrip("/") or "unknown"
 
             if self.path == "/run-script":
                 raw_script = str(body.get("script_path") or "").strip()
+                action_label = f"run-script:{Path(raw_script).name or 'unknown'}"
                 try:
                     validate_bridge_script_path(project_root, raw_script)
                 except Exception as exc:
+                    _log("warning", f"req={req_id} tool={action_label} ok=False error={type(exc).__name__}")
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
                 task = {
                     "kind": "run-script",
                     "script_path": raw_script,
                     "title": f"UE AI Agent: {raw_script}",
+                    "request_id": req_id,
                     "done_event": threading.Event(),
                     "result": None,
                 }
             elif self.path == "/execute-python":
+                action_label = "ue_execute_python"
                 if not is_execute_python_enabled(project_root):
+                    _log_once("exec_python_disabled", "warning", f"req={req_id} tool={action_label} ok=False disabled")
                     self._send_json(
                         403,
                         {
@@ -1926,18 +2029,22 @@ def _make_handler(project_root: Path):
                     "kind": "execute-python",
                     "code": str(body.get("code") or ""),
                     "title": str(body.get("title") or "UE AI Agent: Execute Python"),
+                    "request_id": req_id,
                     "done_event": threading.Event(),
                     "result": None,
                 }
             elif self.path == "/call-tool":
                 tool_name = str(body.get("name") or "").strip()
+                action_label = tool_name or "call-tool"
                 if tool_name not in _TOOL_HANDLERS:
+                    _log("warning", f"req={req_id} tool={action_label} ok=False error=UnknownTool")
                     self._send_json(404, {"ok": False, "error": f"Неизвестный инструмент UE: {tool_name}"})
                     return
                 args = body.get("arguments")
                 if args is None:
                     args = {}
                 if not isinstance(args, dict):
+                    _log("warning", f"req={req_id} tool={action_label} ok=False error=InvalidArgumentsType")
                     self._send_json(400, {"ok": False, "error": "Поле arguments должно быть JSON-объектом."})
                     return
                 task = {
@@ -1945,6 +2052,7 @@ def _make_handler(project_root: Path):
                     "name": tool_name,
                     "arguments": args,
                     "title": f"UE AI Agent: {tool_name}",
+                    "request_id": req_id,
                     "done_event": threading.Event(),
                     "result": None,
                 }
@@ -1954,6 +2062,8 @@ def _make_handler(project_root: Path):
 
             _TASK_QUEUE.put(task)
             if not task["done_event"].wait(timeout=timeout):
+                dur_ms = int((time.perf_counter() - req_started) * 1000)
+                _log("warning", f"req={req_id} tool={action_label} ok=False duration_ms={dur_ms} error=TimeoutError")
                 self._send_json(504, {"ok": False, "error": f"Таймаут ожидания тика редактора UE 5.8 ({timeout:.0f} сек)."})
                 return
 
@@ -1966,6 +2076,7 @@ def _make_handler(project_root: Path):
                     result["image"] = img
                     data_obj["captured_bytes"] = img["bytes"]
                 except Exception as exc:
+                    task["_error_type"] = type(exc).__name__
                     result = {
                         "ok": False,
                         "duration_ms": result.get("duration_ms", 0),
@@ -1974,6 +2085,12 @@ def _make_handler(project_root: Path):
                         "data": None,
                         "error": str(exc),
                     }
+            dur_ms = int((time.perf_counter() - req_started) * 1000)
+            if result.get("ok"):
+                _log("info", f"req={req_id} tool={action_label} ok=True duration_ms={dur_ms}")
+            else:
+                err_type = str(task.get("_error_type") or "ToolError")
+                _log("warning", f"req={req_id} tool={action_label} ok=False duration_ms={dur_ms} error={err_type}")
             self._send_json(200 if result.get("ok") else 500, result)
 
     return BridgeHandler
@@ -2011,11 +2128,7 @@ def start_bridge(
         root = (project_root or _detect_project_root()).resolve()
         token = load_bridge_token(root)
         if not token:
-            try:
-                import unreal
-                unreal.log_warning("[UE AI Agent] Мост не запущен: не задан UE_BRIDGE_TOKEN.")
-            except Exception:
-                pass
+            _log("warning", "Мост не запущен: не задан UE_BRIDGE_TOKEN.")
             return None
 
         _TICK_STATE["stopped"] = False
@@ -2026,6 +2139,7 @@ def start_bridge(
                 import unreal
                 _TICK_STATE["handle"] = unreal.register_slate_post_tick_callback(on_slate_post_tick)
             except Exception as exc:
+                _log("error", f"Не удалось зарегистрировать Slate post-tick callback ({type(exc).__name__})")
                 raise RuntimeError(f"Не удалось зарегистрировать Slate post-tick callback: {exc}") from exc
 
         server = ThreadingHTTPServer(("127.0.0.1", int(port)), _make_handler(root))
@@ -2040,11 +2154,7 @@ def start_bridge(
         _SERVER_STATE["project_root"] = root
         _write_bridge_state(root, actual_port)
 
-        try:
-            import unreal
-            unreal.log(f"[UE AI Agent] Мост v{BRIDGE_PROTOCOL_VERSION} запущен на 127.0.0.1:{actual_port} для {root.name}")
-        except Exception:
-            pass
+        _log("info", f"Мост v{BRIDGE_PROTOCOL_VERSION} запущен на 127.0.0.1:{actual_port} для {root.name}")
         return {
             "port": actual_port,
             "project_root": str(root),
@@ -2061,16 +2171,18 @@ def stop_bridge() -> None:
             try:
                 import unreal
                 unreal.unregister_slate_post_tick_callback(handle)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log("warning", f"Не удалось снять Slate post-tick callback ({type(exc).__name__})")
             _TICK_STATE["handle"] = None
 
         server = _SERVER_STATE.get("server")
         proj_root = _SERVER_STATE.get("project_root")
         if server is not None:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError, RuntimeError):
+                # Остановка HTTP-сервера при закрытии моста; сокет мог быть уже закрыт.
                 server.shutdown()
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError):
+                # Закрытие сокета сервера при остановке моста безопасно.
                 server.server_close()
         _SERVER_STATE["server"] = None
         _SERVER_STATE["thread"] = None
@@ -2078,5 +2190,6 @@ def stop_bridge() -> None:
         _SERVER_STATE["project_root"] = None
 
         if proj_root is not None:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError):
+                # Удаление временного bridge_state.json при остановке моста; сбой некритичен.
                 (Path(proj_root) / META_DIR / BRIDGE_STATE_FILE).unlink(missing_ok=True)

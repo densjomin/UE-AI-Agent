@@ -34,6 +34,7 @@ from uuid import uuid4
 import webbrowser
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 def _resolve_app_version(raw: str) -> str:
     clean = str(raw or "").strip()
@@ -882,7 +883,7 @@ def load_chat_history(root: Path) -> list[dict]:
         msgs = data.get("messages", [])
         return msgs if isinstance(msgs, list) else []
     except (OSError, json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
-        logger.warning("load_chat_history_failed (%s)", type(exc).__name__, exc_info=True)
+        logger.warning("load_chat_history_failed (%s)", type(exc).__name__)
         return []
 
 
@@ -971,11 +972,21 @@ def extract_docx_text(raw: bytes) -> str:
     with zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("В файле .docx не найдено содержимое word/document.xml.")
-        raw_doc = read_zip_member_limited(
-            zf,
-            "word/document.xml",
-            max_bytes=min(MAX_OFFICE_XML_BYTES, MAX_OFFICE_TOTAL_BYTES),
-        )
+        try:
+            raw_doc = read_zip_member_limited(
+                zf,
+                "word/document.xml",
+                max_bytes=min(MAX_OFFICE_XML_BYTES, MAX_OFFICE_TOTAL_BYTES),
+            )
+        except (
+            zlib.error,
+            EOFError,
+            RuntimeError,
+            NotImplementedError,
+            zipfile.LargeZipFile,
+            zipfile.BadZipFile,
+        ) as exc:
+            raise ValueError("Файл повреждён или защищён паролем.") from exc
         root = _parse_safe_office_xml(raw_doc)
 
     def para_text(p_elem) -> str:
@@ -1035,11 +1046,21 @@ def extract_xlsx_text(raw: bytes) -> str:
                 raise ValueError(
                     f"Распакованный XML документа превышает общий лимит ({format_file_size(MAX_OFFICE_TOTAL_BYTES)})."
                 )
-            raw_xml = read_zip_member_limited(
-                zf,
-                member_name,
-                max_bytes=min(MAX_OFFICE_XML_BYTES, remaining_budget),
-            )
+            try:
+                raw_xml = read_zip_member_limited(
+                    zf,
+                    member_name,
+                    max_bytes=min(MAX_OFFICE_XML_BYTES, remaining_budget),
+                )
+            except (
+                zlib.error,
+                EOFError,
+                RuntimeError,
+                NotImplementedError,
+                zipfile.LargeZipFile,
+                zipfile.BadZipFile,
+            ) as exc:
+                raise ValueError("Файл повреждён или защищён паролем.") from exc
             remaining_budget -= len(raw_xml)
             return _parse_safe_office_xml(raw_xml)
 
@@ -1180,8 +1201,17 @@ def extract_zip_text(raw: bytes, archive_name: str) -> str:
                     info,
                     max_bytes=min(SNAPSHOT_FILE_LIMIT, MAX_ZIP_EXPANDED - total_expanded),
                 )
-            except ValueError:
+            except (
+                ValueError,
+                zlib.error,
+                EOFError,
+                RuntimeError,
+                NotImplementedError,
+                zipfile.LargeZipFile,
+                zipfile.BadZipFile,
+            ) as exc:
                 skipped += 1
+                logger.debug("extract_zip_member_skipped file=%s (%s)", entry_name, type(exc).__name__)
                 continue
             total_expanded += len(data)
             processed += 1
@@ -2084,7 +2114,7 @@ def parse_json_reply(raw_text: str) -> dict:
             if isinstance(data, dict):
                 return data
         except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
-            logger.warning("parse_json_reply_fallback (%s) len=%d", type(exc).__name__, len(cleaned), exc_info=True)
+            logger.warning("parse_json_reply_fallback (%s) len=%d", type(exc).__name__, len(cleaned))
     return {
         "reply": (raw_text or "").strip() or "Пустой ответ.",
         "planSteps": [],
@@ -3314,7 +3344,7 @@ class EpicMcpClient:
             try:
                 skills_res = self.read_skill("")
             except Exception as exc:
-                logger.warning("epic_preload_read_skills_failed (%s)", type(exc).__name__, exc_info=True)
+                logger.warning("epic_preload_read_skills_failed (%s)", type(exc).__name__)
             if skills_res.get("ok"):
                 sdata = skills_res.get("data")
                 skill_names: list[str] = []
@@ -3607,7 +3637,7 @@ def request_gemini_mcp_loop(
         try:
             epic_catalog_note = get_epic_mcp_client(epic_mcp_url).get_preloaded_context()
         except Exception as exc:
-            logger.warning("epic_preload_failed (%s)", type(exc).__name__, exc_info=True)
+            logger.warning("epic_preload_failed (%s)", type(exc).__name__)
     else:
         epic_note = (
             f"Канал 2 (Epic Unreal MCP {epic_probe.get('url')}) сейчас недоступен (порт закрыт или плагины Unreal MCP / Toolset Registry не включены в UE 5.8)."
@@ -3747,7 +3777,7 @@ def request_gemini_mcp_loop(
                 try:
                     tool_meta = client.get_tool_meta(target_tool)
                 except Exception as exc:
-                    logger.warning("epic_get_tool_meta_failed tool=%s (%s)", target_tool, type(exc).__name__, exc_info=True)
+                    logger.warning("epic_get_tool_meta_failed tool=%s (%s)", target_tool, type(exc).__name__)
                 is_ro, _safety_why = classify_epic_mcp_tool_safety(target_tool, tool_meta)
                 if mcp_policy == "confirm_writes" and not is_ro and confirm_fn is not None:
                     approved = bool(confirm_fn(f"epic_mcp_call_tool ({target_tool})", parsed_epic_args))
@@ -3826,7 +3856,7 @@ def request_gemini_mcp_loop(
                 if res.get("ok"):
                     return res, None
             except Exception as exc:
-                logger.warning("ue_get_output_log_bridge_failed (%s)", type(exc).__name__, exc_info=True)
+                logger.warning("ue_get_output_log_bridge_failed (%s)", type(exc).__name__)
             tail = collect_ue_log_tail(proj_root, max_lines=int(fn_args.get("max_lines") or 80))
             return {"ok": True, "mode": "local_fallback", "tail": tail or "Логи в Saved/Logs не найдены."}, None
 
@@ -4365,7 +4395,7 @@ def check_uproject_plugin_enabled(root: Path, plugin_name: str) -> bool:
     try:
         data = read_json(uproj)
     except (OSError, json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
-        logger.warning("check_uproject_plugin_read_failed file=%s (%s)", uproj.name, type(exc).__name__, exc_info=True)
+        logger.warning("check_uproject_plugin_read_failed file=%s (%s)", uproj.name, type(exc).__name__)
         return False
     for pl in data.get("Plugins") or []:
         if isinstance(pl, dict) and pl.get("Name") == plugin_name:
@@ -4511,7 +4541,7 @@ def collect_ue_log_tail(root: Path, max_lines: int = 80) -> str:
     try:
         lines = _read_tail_log_lines(log_file)
     except (OSError, UnicodeError, ValueError) as exc:
-        logger.warning("collect_ue_log_tail_failed file=%s (%s)", log_file.name, type(exc).__name__, exc_info=True)
+        logger.warning("collect_ue_log_tail_failed file=%s (%s)", log_file.name, type(exc).__name__)
         return ""
     err_lines = [ln.strip() for ln in lines if _UE_LOG_ERR_RE.search(ln)]
     out_parts: list[str] = [f"Файл лога UE: {log_file.relative_to(root).as_posix()}"]
@@ -5004,7 +5034,7 @@ def execute_script_offline(
                         try:
                             res = read_json(result_path)
                         except (OSError, json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
-                            logger.warning("offline_ue_final_result_read_failed (%s)", type(exc).__name__, exc_info=True)
+                            logger.warning("offline_ue_final_result_read_failed (%s)", type(exc).__name__)
                             res = None
                     break
                 time.sleep(0.5)

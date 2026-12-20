@@ -2958,7 +2958,8 @@ class ExceptionHandlingAuditTests(unittest.TestCase):
         py_files = sorted((repo_root / "src" / "python").glob("*.py"))
         self.assertGreaterEqual(len(py_files), 3)
 
-        # 1. Во всех src/python/*.py нет голого except: и except BaseException
+        # 1. Во всех src/python/*.py нет голого except:, except BaseException, B110/B112 (except Exception/BaseException: pass|continue),
+        #    а ue_editor_bridge.py и init_unreal.py не импортируют stdlib logging
         for p in py_files:
             tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
             for node in ast.walk(tree):
@@ -2966,6 +2967,16 @@ class ExceptionHandlingAuditTests(unittest.TestCase):
                     self.assertIsNotNone(node.type, f"Голый except в {p}:{node.lineno}")
                     tname = ast.unparse(node.type)
                     self.assertNotIn("BaseException", tname, f"BaseException в {p}:{node.lineno}")
+                    body = node.body
+                    only_pass_or_cont = len(body) == 1 and isinstance(body[0], (ast.Pass, ast.Continue))
+                    if only_pass_or_cont and tname in ("Exception", "BaseException", ""):
+                        self.fail(f"Тихое подавление B110/B112 в {p}:{node.lineno} (except {tname})")
+                if p.name != "ai_agent.py":
+                    if isinstance(node, ast.Import):
+                        for al in node.names:
+                            self.assertNotEqual(al.name, "logging", f"Запрещён import logging в {p}:{node.lineno}")
+                    elif isinstance(node, ast.ImportFrom) and node.module == "logging":
+                        self.fail(f"Запрещён from logging import ... в {p}:{node.lineno}")
 
         # 2. В ai_agent.py (и исходнике, и собранном файле):
         #    - нет except Exception/BaseException: pass|continue;
@@ -3536,6 +3547,335 @@ class ExceptionHandlingAuditTests(unittest.TestCase):
             agent._HTTP_KEEPALIVE_POOL.invalidate(base_url2)
             srv2.shutdown()
             srv2.server_close()
+
+    def test_t8_b3_corrupt_and_encrypted_zip_docx_xlsx_and_no_fallback_traceback(self):
+        import struct
+
+        def _make_corrupt_stream_zip(target_name: str, entries: dict[str, bytes]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for nm, payload in entries.items():
+                    zf.writestr(nm, payload)
+            raw = bytearray(buf.getvalue())
+            with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+                info = zf.getinfo(target_name)
+                fname_len, extra_len = struct.unpack_from("<HH", raw, info.header_offset + 26)
+                data_start = info.header_offset + 30 + fname_len + extra_len
+                self.assertGreaterEqual(info.compress_size, 4)
+                for pos in range(data_start, data_start + min(8, info.compress_size)):
+                    raw[pos] ^= 0xFF
+            return bytes(raw)
+
+        def _make_encrypted_flag_zip(target_name: str, entries: dict[str, bytes]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for nm, payload in entries.items():
+                    zf.writestr(nm, payload)
+            raw = bytearray(buf.getvalue())
+            with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+                info = zf.getinfo(target_name)
+                # Бит 0x0001 (шифрование) в local file header
+                local_flags = struct.unpack_from("<H", raw, info.header_offset + 6)[0]
+                struct.pack_into("<H", raw, info.header_offset + 6, local_flags | 0x0001)
+            # Бит 0x0001 (шифрование) в central directory header для target_name
+            target_bytes = target_name.encode("utf-8")
+            idx = 0
+            patched_cd = False
+            while True:
+                cd_pos = raw.find(b"PK\x01\x02", idx)
+                if cd_pos < 0:
+                    break
+                name_len = struct.unpack_from("<H", raw, cd_pos + 28)[0]
+                cd_name = bytes(raw[cd_pos + 46 : cd_pos + 46 + name_len])
+                if cd_name == target_bytes:
+                    cd_flags = struct.unpack_from("<H", raw, cd_pos + 8)[0]
+                    struct.pack_into("<H", raw, cd_pos + 8, cd_flags | 0x0001)
+                    patched_cd = True
+                    break
+                idx = cd_pos + 4
+            self.assertTrue(patched_cd)
+            return bytes(raw)
+
+        # 1. ZIP с повреждённым zlib-потоком: битая запись пропускается (debug), живая читается
+        corrupt_zip = _make_corrupt_stream_zip(
+            "docs/corrupt.txt",
+            {
+                "docs/corrupt.txt": b"CorruptDeflatePayload_" * 40,
+                "docs/good.txt": b"Good surviving file content",
+            },
+        )
+        with self.assertLogs(agent.logger, level="DEBUG") as cm_czip:
+            out_czip = agent.extract_zip_text(corrupt_zip, "corrupt.zip")
+        self.assertIn("Good surviving file content", out_czip)
+        self.assertIn("пропущено/бинарных: 1", out_czip)
+        self.assertTrue(
+            any("extract_zip_member_skipped file=docs/corrupt.txt" in m for m in cm_czip.output)
+        )
+
+        # 2. ZIP с зашифрованной записью (RuntimeError): зашифрованная пропускается, живая читается
+        encrypted_zip = _make_encrypted_flag_zip(
+            "docs/secret.txt",
+            {
+                "docs/secret.txt": b"EncryptedPayload_" * 20,
+                "docs/good.txt": b"Readable companion file",
+            },
+        )
+        with self.assertLogs(agent.logger, level="DEBUG") as cm_ezip:
+            out_ezip = agent.extract_zip_text(encrypted_zip, "encrypted.zip")
+        self.assertIn("Readable companion file", out_ezip)
+        self.assertIn("пропущено/бинарных: 1", out_ezip)
+        self.assertTrue(
+            any(
+                "extract_zip_member_skipped file=docs/secret.txt" in m and "RuntimeError" in m
+                for m in cm_ezip.output
+            )
+        )
+
+        # 3. DOCX с повреждённым потоком -> ValueError("Файл повреждён или защищён паролем.")
+        corrupt_docx = _make_corrupt_stream_zip(
+            "word/document.xml",
+            {
+                "word/document.xml": (
+                    b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    b"<w:body><w:p><w:r><w:t>" + (b"WordText " * 60) + b"</w:t></w:r></w:p></w:body></w:document>"
+                ),
+            },
+        )
+        with self.assertRaises(ValueError) as cm_docx:
+            agent.extract_docx_text(corrupt_docx)
+        self.assertEqual(str(cm_docx.exception), "Файл повреждён или защищён паролем.")
+
+        # 4. XLSX с повреждённым потоком -> ValueError("Файл повреждён или защищён паролем.")
+        corrupt_xlsx = _make_corrupt_stream_zip(
+            "xl/worksheets/sheet1.xml",
+            {
+                "xl/worksheets/sheet1.xml": (
+                    b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    b"<sheetData>" + (b'<row r="1"><c r="A1"><v>42</v></c></row>' * 25) + b"</sheetData></worksheet>"
+                ),
+            },
+        )
+        with self.assertRaises(ValueError) as cm_xlsx:
+            agent.extract_xlsx_text(corrupt_xlsx)
+        self.assertEqual(str(cm_xlsx.exception), "Файл повреждён или защищён паролем.")
+
+        # Дополнительно: повреждённые .docx и .xlsx внутри обычного ZIP пропускаются, живой файл читается
+        outer_buf = io.BytesIO()
+        with zipfile.ZipFile(outer_buf, "w", compression=zipfile.ZIP_DEFLATED) as ozf:
+            ozf.writestr("bad.docx", corrupt_docx)
+            ozf.writestr("bad.xlsx", corrupt_xlsx)
+            ozf.writestr("ok.txt", b"Plain text after broken office docs")
+        with self.assertLogs(agent.logger, level="DEBUG") as cm_outer:
+            out_outer = agent.extract_zip_text(outer_buf.getvalue(), "mixed.zip")
+        self.assertIn("Plain text after broken office docs", out_outer)
+        self.assertIn("пропущено/бинарных: 2", out_outer)
+        self.assertTrue(any("extract_zip_docx_skipped file=bad.docx" in m for m in cm_outer.output))
+        self.assertTrue(any("extract_zip_xlsx_skipped file=bad.xlsx" in m for m in cm_outer.output))
+
+        # 5. parse_json_reply_fallback пишет warning БЕЗ трейсбека (exc_info=False)
+        with self.assertLogs(agent.logger, level="WARNING") as cm_json_fb:
+            parsed_fb = agent.parse_json_reply("Обычный ответ без JSON {не JSON}")
+        self.assertEqual(parsed_fb["reply"], "Обычный ответ без JSON {не JSON}")
+        self.assertTrue(any("parse_json_reply_fallback" in m for m in cm_json_fb.output))
+        self.assertFalse(any("Traceback" in m for m in cm_json_fb.output))
+
+    def test_t8_c_bridge_and_init_logging_with_fake_unreal(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        bridge_path = repo_root / "src" / "python" / "ue_editor_bridge.py"
+        init_path = repo_root / "src" / "python" / "init_unreal.py"
+
+        info_logs: list[str] = []
+        warn_logs: list[str] = []
+        err_logs: list[str] = []
+        fake_unreal = type(sys)("unreal")
+        fake_unreal.log = lambda msg: info_logs.append(str(msg))
+        fake_unreal.log_warning = lambda msg: warn_logs.append(str(msg))
+        fake_unreal.log_error = lambda msg: err_logs.append(str(msg))
+        fake_unreal.register_slate_post_tick_callback = lambda _cb: "fake_tick_handle"
+        fake_unreal.unregister_slate_post_tick_callback = lambda _h: None
+
+        orig_unreal = sys.modules.get("unreal")
+        orig_env_token = os.environ.get("UE_BRIDGE_TOKEN")
+        bridge_token = "T8C_SUPER_SECRET_BRIDGE_TOKEN_987654"
+        sys.modules["unreal"] = fake_unreal
+        os.environ["UE_BRIDGE_TOKEN"] = bridge_token
+        try:
+            spec = importlib.util.spec_from_file_location("ue_bridge_t8c_test", bridge_path)
+            assert spec and spec.loader
+            bridge = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bridge)
+
+            def failing_tool(_root, _args):
+                raise RuntimeError("tool_internal_boom_secret_XYZ")
+
+            def ok_tool(_root, args):
+                return {"echo_ok": True, "val": args.get("num", 1)}
+
+            bridge._TOOL_HANDLERS["t8c_fail_tool"] = failing_tool
+            bridge._TOOL_HANDLERS["t8c_ok_tool"] = ok_tool
+
+            stop_pump = threading.Event()
+            with tempfile.TemporaryDirectory() as tmp:
+                proj_root = Path(tmp)
+                start_info = bridge.start_bridge(project_root=proj_root, port=0, register_tick=True)
+                self.assertIsNotNone(start_info)
+                port = int(start_info["port"])
+
+                def tick_pump():
+                    while not stop_pump.is_set():
+                        bridge.on_slate_post_tick(0.016)
+                        time.sleep(0.005)
+
+                pump_thread = threading.Thread(target=tick_pump, daemon=True)
+                pump_thread.start()
+                try:
+                    # 1. Запрос с X-Request-Id к падающему инструменту -> ошибка клиенту + unreal.log_warning с X-Request-Id, без токена и аргументов
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        req_body = json.dumps(
+                            {
+                                "name": "t8c_fail_tool",
+                                "arguments": {"secret_arg": "DO_NOT_LOG_ARG_777"},
+                            }
+                        ).encode("utf-8")
+                        conn.request(
+                            "POST",
+                            "/call-tool",
+                            body=req_body,
+                            headers={
+                                "Content-Type": "application/json",
+                                "Authorization": f"Bearer {bridge_token}",
+                                "X-Request-Id": "req-t8c-err-1",
+                            },
+                        )
+                        resp = conn.getresponse()
+                        resp_data = json.loads(resp.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+                    self.assertEqual(resp.status, 500)
+                    self.assertFalse(resp_data["ok"])
+                    self.assertIn("RuntimeError", resp_data["error"])
+                    self.assertTrue(
+                        any(
+                            "[UE AI Agent]" in m
+                            and "req=req-t8c-err-1" in m
+                            and "tool=t8c_fail_tool" in m
+                            and "ok=False" in m
+                            and "duration_ms=" in m
+                            for m in warn_logs
+                        ),
+                        f"Ожидался warn с X-Request-Id, получено: {warn_logs}",
+                    )
+
+                    # 2. Запрос БЕЗ X-Request-Id не ломается и пишет req=- в журнал
+                    conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn2.request(
+                            "POST",
+                            "/call-tool",
+                            body=json.dumps({"name": "t8c_ok_tool", "arguments": {"num": 42}}).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "Authorization": f"Bearer {bridge_token}",
+                            },
+                        )
+                        resp2 = conn2.getresponse()
+                        resp2_data = json.loads(resp2.read().decode("utf-8"))
+                    finally:
+                        conn2.close()
+                    self.assertEqual(resp2.status, 200)
+                    self.assertTrue(resp2_data["ok"])
+                    self.assertEqual(resp2_data["data"]["val"], 42)
+                    self.assertTrue(
+                        any(
+                            "[UE AI Agent]" in m
+                            and "req=-" in m
+                            and "tool=t8c_ok_tool" in m
+                            and "ok=True" in m
+                            and "duration_ms=" in m
+                            for m in info_logs
+                        )
+                    )
+
+                    # 3. Многократные неавторизованные запросы логируются через _log_once (один раз за серию)
+                    warn_before = len(warn_logs)
+                    for _ in range(5):
+                        bad_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        try:
+                            bad_conn.request("GET", "/health", headers={"X-Request-Id": "req-noauth"})
+                            bad_resp = bad_conn.getresponse()
+                            bad_resp.read()
+                            self.assertEqual(bad_resp.status, 401)
+                        finally:
+                            bad_conn.close()
+                    auth_warns = [m for m in warn_logs[warn_before:] if "auth_rejected" in m]
+                    self.assertEqual(len(auth_warns), 1)
+                finally:
+                    stop_pump.set()
+                    pump_thread.join(timeout=2)
+                    bridge.stop_bridge()
+
+                # 4. Токен и тело/аргументы ни разу не попали ни в один журнал unreal
+                all_logs = "\n".join(info_logs + warn_logs + err_logs)
+                self.assertNotIn(bridge_token, all_logs)
+                self.assertNotIn("DO_NOT_LOG_ARG_777", all_logs)
+                self.assertNotIn("tool_internal_boom_secret_XYZ", all_logs)
+
+                # 5. Сбой внутри on_slate_post_tick не роняет тик редактора и вызывает unreal.log_error
+                bridge._TICK_STATE["stopped"] = False
+                bridge._SERVER_STATE["project_root"] = None
+                bridge._TASK_QUEUE.put({"kind": "call-tool", "name": "t8c_ok_tool", "arguments": {}, "done_event": threading.Event()})
+                with mock.patch.object(bridge, "_detect_project_root", side_effect=RuntimeError("tick root failed")):
+                    bridge.on_slate_post_tick(0.016)
+                self.assertFalse(bridge._TICK_STATE["in_step"])
+                self.assertTrue(any("[UE AI Agent]" in m and "on_slate_post_tick" in m for m in err_logs))
+
+            # 6. Вне Unreal (нет модуля unreal) _log печатает в stderr и маскирует Bearer
+            sys.modules.pop("unreal", None)
+            stderr_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr_buf):
+                bridge._log("warning", f"test fallback Bearer {bridge_token}")
+            stderr_out = stderr_buf.getvalue()
+            self.assertIn("[UE AI Agent]", stderr_out)
+            self.assertIn("Bearer ***", stderr_out)
+            self.assertNotIn(bridge_token, stderr_out)
+
+            # 7. init_unreal.py при ошибке start_bridge вызывает unreal.log_warning и не падает
+            sys.modules["unreal"] = fake_unreal
+            fake_bridge_mod = type(sys)("ue_editor_bridge")
+
+            def fail_start():
+                raise RuntimeError("bridge start failed cleanly")
+
+            fake_bridge_mod.start_bridge = fail_start
+            orig_bridge_mod = sys.modules.get("ue_editor_bridge")
+            sys.modules["ue_editor_bridge"] = fake_bridge_mod
+            warn_count_before_init = len(warn_logs)
+            try:
+                init_spec = importlib.util.spec_from_file_location("init_unreal_t8c_test", init_path)
+                assert init_spec and init_spec.loader
+                init_mod = importlib.util.module_from_spec(init_spec)
+                init_spec.loader.exec_module(init_mod)
+            finally:
+                if orig_bridge_mod is not None:
+                    sys.modules["ue_editor_bridge"] = orig_bridge_mod
+                else:
+                    sys.modules.pop("ue_editor_bridge", None)
+            self.assertTrue(
+                any(
+                    "[UE AI Agent]" in m and "ue_editor_bridge" in m
+                    for m in warn_logs[warn_count_before_init:]
+                )
+            )
+        finally:
+            if orig_unreal is not None:
+                sys.modules["unreal"] = orig_unreal
+            else:
+                sys.modules.pop("unreal", None)
+            if orig_env_token is not None:
+                os.environ["UE_BRIDGE_TOKEN"] = orig_env_token
+            else:
+                os.environ.pop("UE_BRIDGE_TOKEN", None)
 
 
 if __name__ == "__main__":
