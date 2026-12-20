@@ -881,7 +881,8 @@ def load_chat_history(root: Path) -> list[dict]:
         data = read_json(path)
         msgs = data.get("messages", [])
         return msgs if isinstance(msgs, list) else []
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+        logger.warning("load_chat_history_failed (%s)", type(exc).__name__, exc_info=True)
         return []
 
 
@@ -1187,14 +1188,16 @@ def extract_zip_text(raw: bytes, archive_name: str) -> str:
             if ext == ".docx":
                 try:
                     entry_text = extract_docx_text(data)
-                except Exception:
+                except (ValueError, zipfile.BadZipFile, ET.ParseError, KeyError, UnicodeError, RecursionError) as exc:
                     skipped += 1
+                    logger.debug("extract_zip_docx_skipped file=%s (%s)", entry_name, type(exc).__name__)
                     continue
             elif ext == ".xlsx":
                 try:
                     entry_text = extract_xlsx_text(data)
-                except Exception:
+                except (ValueError, zipfile.BadZipFile, ET.ParseError, KeyError, UnicodeError, RecursionError) as exc:
                     skipped += 1
+                    logger.debug("extract_zip_xlsx_skipped file=%s (%s)", entry_name, type(exc).__name__)
                     continue
             elif ext in TEXT_ATTACHMENT_EXTS:
                 if b"\0" in data or SENSITIVE_RE.search(data):
@@ -1202,8 +1205,9 @@ def extract_zip_text(raw: bytes, archive_name: str) -> str:
                     continue
                 try:
                     entry_text = _decode_text_bytes(data)
-                except Exception:
+                except (ValueError, UnicodeDecodeError) as exc:
                     skipped += 1
+                    logger.debug("extract_zip_text_skipped file=%s (%s)", entry_name, type(exc).__name__)
                     continue
             else:
                 skipped += 1
@@ -1412,13 +1416,15 @@ def enable_windows_drag_drop(root, on_drop_cb) -> bool:
                 if old_ptr:
                     return user32.CallWindowProcW(old_ptr, h, msg, wparam, lparam)
                 return user32.DefWindowProcW(h, msg, wparam, lparam)
-            except Exception:
+            except Exception as exc:
+                logger.warning("dnd_wnd_proc_failed (%s)", type(exc).__name__, exc_info=True)
                 try:
                     old_ptr = old_proc_holder["ptr"]
                     if old_ptr:
                         return user32.CallWindowProcW(old_ptr, h, msg, wparam, lparam)
                     return user32.DefWindowProcW(h, msg, wparam, lparam)
-                except Exception:
+                except Exception as fallback_exc:
+                    logger.debug("dnd_wnd_proc_fallback_failed (%s)", type(fallback_exc).__name__)
                     return 0
 
         new_proc = WNDPROC(wnd_proc)
@@ -1448,7 +1454,8 @@ def enable_windows_drag_drop(root, on_drop_cb) -> bool:
         root._dnd_queue = drop_queue
         root.after(80, poll_drops)
         return True
-    except Exception:
+    except Exception as exc:
+        logger.warning("enable_windows_drag_drop_failed (%s)", type(exc).__name__, exc_info=True)
         return False
 
 
@@ -1729,6 +1736,7 @@ def fetch_urls_context(urls: list[str], opener=None, resolver=None) -> tuple[lis
         try:
             return [fetch_url_page(targets[0], opener=opener, resolver=resolver)], []
         except Exception as exc:
+            logger.warning("url_fetch_failed (%s)", type(exc).__name__)
             return [], [{"url": targets[0], "reason": str(exc)}]
 
     results: list[tuple[bool, dict]] = [None] * len(targets)  # type: ignore[list-item]
@@ -1742,6 +1750,7 @@ def fetch_urls_context(urls: list[str], opener=None, resolver=None) -> tuple[lis
             try:
                 results[idx] = (True, fut.result())
             except Exception as exc:
+                logger.warning("url_fetch_failed (%s)", type(exc).__name__)
                 results[idx] = (False, {"url": u, "reason": str(exc)})
 
     pages = [payload for ok, payload in results if ok]
@@ -1763,7 +1772,8 @@ def _read_sse_response_until_target(resp: http.client.HTTPResponse, req_id: int 
             return False
         try:
             obj = json.loads(joined)
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+            logger.debug("mcp_sse_stream_chunk_not_json (%s) len=%d", type(exc).__name__, len(joined))
             return False
         if not isinstance(obj, dict):
             return False
@@ -1812,8 +1822,16 @@ def _read_gemini_sse_response(resp: http.client.HTTPResponse, on_progress=None) 
         if not force and (now - last_notify) < 0.45:
             return
         last_notify = now
-        with contextlib.suppress(Exception):
+        try:
             on_progress(stage, thought_chars, out_chars)
+        except Exception as exc:
+            log_once(
+                "sse_on_progress_failed",
+                "sse_on_progress_failed (%s)",
+                type(exc).__name__,
+                level=logging.WARNING,
+                repeat_every=20,
+            )
 
     def _flush_event() -> None:
         nonlocal thought_chars, out_chars, last_error, last_usage
@@ -1825,7 +1843,8 @@ def _read_gemini_sse_response(resp: http.client.HTTPResponse, on_progress=None) 
             return
         try:
             obj = json.loads(joined)
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+            logger.debug("gemini_sse_event_not_json (%s) len=%d", type(exc).__name__, len(joined))
             return
         if not isinstance(obj, dict):
             return
@@ -1892,7 +1911,8 @@ class _HttpKeepAlivePool:
                     evicted = self._buckets.pop(evict_key)
                     for item in evicted["conns"]:
                         conn = item[0] if isinstance(item, tuple) else item
-                        with contextlib.suppress(Exception):
+                        with contextlib.suppress(OSError, http.client.HTTPException):
+                            # Закрытие сокета при вытеснении бакета из пула безопасно.
                             conn.close()
                 bucket = {"lock": threading.Lock(), "conns": []}
                 self._buckets[key] = bucket
@@ -1911,7 +1931,8 @@ class _HttpKeepAlivePool:
             bucket["conns"].clear()
         for item in items:
             conn = item[0] if isinstance(item, tuple) else item
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                # Закрытие сокета при инвалидации пула безопасно.
                 conn.close()
 
     def clear(self) -> None:
@@ -1924,7 +1945,8 @@ class _HttpKeepAlivePool:
                 bucket["conns"].clear()
             for item in items:
                 conn = item[0] if isinstance(item, tuple) else item
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    # Закрытие сокета при очистке HTTP-пула безопасно.
                     conn.close()
 
     def _open_conn(self, scheme: str, host: str, port: int, timeout: float):
@@ -1948,15 +1970,18 @@ class _HttpKeepAlivePool:
                 was_reused = True
                 break
         for old_conn in stale:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                # Закрытие протухшего сокета при очистке пула безопасно.
                 old_conn.close()
         if conn is None:
             conn = self._open_conn(scheme, host, int(port), req_timeout)
         else:
             conn.timeout = req_timeout
-            if getattr(conn, "sock", None) is not None:
-                with contextlib.suppress(Exception):
-                    conn.sock.settimeout(req_timeout)
+            sock_obj = getattr(conn, "sock", None)
+            if sock_obj is not None and callable(getattr(sock_obj, "settimeout", None)):
+                with contextlib.suppress(OSError):
+                    # Сокет мог уже закрыться; при последующем запросе сработает повтор соединения.
+                    sock_obj.settimeout(req_timeout)
         return conn, was_reused
 
     def _release_conn(self, bucket: dict, conn) -> None:
@@ -1968,7 +1993,8 @@ class _HttpKeepAlivePool:
             else:
                 drop = True
         if drop:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                # Закрытие лишнего соединения при заполнении бакета безопасно.
                 conn.close()
 
     def request(
@@ -2021,13 +2047,15 @@ class _HttpKeepAlivePool:
                     early_closed = False
 
                 if early_closed or getattr(resp, "will_close", False):
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(OSError, http.client.HTTPException):
+                        # Закрытие завершённого/частично прочитанного соединения безопасно.
                         conn.close()
                 else:
                     self._release_conn(bucket, conn)
                 return int(resp.status), resp_headers, raw_bytes
             except (http.client.HTTPException, OSError, TimeoutError) as exc:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    # Сброс сбойного соединения перед повтором или выбросом ошибки безопасен.
                     conn.close()
                 if was_reused and attempt == 0 and not isinstance(exc, TimeoutError):
                     continue
@@ -2046,7 +2074,7 @@ def parse_json_reply(raw_text: str) -> dict:
         data = json.loads(cleaned)
         if isinstance(data, dict):
             return data
-    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+    except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
         logger.debug("parse_json_reply_direct_failed (%s)", type(exc).__name__)
     start = cleaned.find("{")
     end = cleaned.rfind("}")
@@ -2055,7 +2083,7 @@ def parse_json_reply(raw_text: str) -> dict:
             data = json.loads(cleaned[start : end + 1])
             if isinstance(data, dict):
                 return data
-        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
             logger.warning("parse_json_reply_fallback (%s) len=%d", type(exc).__name__, len(cleaned), exc_info=True)
     return {
         "reply": (raw_text or "").strip() or "Пустой ответ.",
@@ -2611,7 +2639,7 @@ def _parse_mcp_sse_payload(raw_text: str, req_id: int | str | None = None) -> di
             obj = json.loads(joined)
             if isinstance(obj, dict):
                 events.append(obj)
-        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
             logger.warning("epic_mcp_sse_event_parse_failed (%s) len=%d", type(exc).__name__, len(joined))
 
     for line in (raw_text or "").splitlines():
@@ -2753,7 +2781,7 @@ class EpicMcpClient:
                 err_obj = json.loads(err_raw)
                 if isinstance(err_obj, dict) and isinstance(err_obj.get("error"), dict):
                     msg = str(err_obj["error"].get("message") or msg)
-            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
                 logger.debug("epic_mcp_error_body_not_json status=%s (%s)", status, type(exc).__name__)
             raise EpicMcpError(f"Epic MCP HTTP {status}: {msg}", http_status=status)
 
@@ -2906,8 +2934,10 @@ class EpicMcpClient:
         combined_text = "\n".join(texts).strip()
         parsed_data = structured
         if parsed_data is None and combined_text:
-            with contextlib.suppress(Exception):
+            try:
                 parsed_data = json.loads(combined_text)
+            except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+                logger.debug("epic_mcp_result_not_json (%s) len=%d", type(exc).__name__, len(combined_text))
 
         out: dict = {"ok": not is_error}
         if parsed_data is not None:
@@ -3281,8 +3311,10 @@ class EpicMcpClient:
                 sections.append("Toolset'ы Epic MCP:\n" + "\n".join(ts_lines)[:2200])
 
             skills_res: dict = {}
-            with contextlib.suppress(Exception):
+            try:
                 skills_res = self.read_skill("")
+            except Exception as exc:
+                logger.warning("epic_preload_read_skills_failed (%s)", type(exc).__name__, exc_info=True)
             if skills_res.get("ok"):
                 sdata = skills_res.get("data")
                 skill_names: list[str] = []
@@ -3372,7 +3404,8 @@ def _collect_mcp_function_declarations(
         try:
             bridge_tools = list_bridge_tools(root, base_dir, probe=probe)
             decls.extend(_strip_bridge_tool_for_gemini(t) for t in bridge_tools)
-        except Exception:
+        except Exception as exc:
+            logger.warning("bridge_list_tools_failed (%s)", type(exc).__name__, exc_info=True)
             bridge_ready = False
     if not bridge_ready:
         # Even when bridge is disabled, offline, or outdated, keep ue_get_output_log available via local fallback
@@ -3405,7 +3438,8 @@ def _sleep_cancellable(seconds: float, cancel_event: threading.Event | None) -> 
 def _compact_tool_result_dict(res: dict, max_chars: int = 1200) -> dict:
     try:
         raw_str = json.dumps(res, ensure_ascii=False)
-    except Exception:
+    except (TypeError, ValueError, OverflowError) as exc:
+        logger.debug("compact_tool_result_json_failed (%s)", type(exc).__name__)
         return {"ok": bool(res.get("ok")), "_compacted": True, "summary_preview": str(res)[:320]}
     if len(raw_str) <= max_chars:
         return res
@@ -3671,8 +3705,10 @@ def request_gemini_mcp_loop(
 
     def emit_step(step_num: int, label: str) -> None:
         if on_step is not None:
-            with contextlib.suppress(Exception):
+            try:
                 on_step(step_num, limit_steps, label)
+            except Exception as exc:
+                logger.warning("mcp_on_step_failed step=%d (%s)", step_num, type(exc).__name__, exc_info=True)
 
     def run_single_tool(fn_name: str, fn_args: dict) -> tuple[dict, dict | None]:
         if fn_name.startswith("epic_mcp_"):
@@ -3701,15 +3737,17 @@ def request_gemini_mcp_loop(
                     else:
                         try:
                             loaded_args = json.loads(str(raw_json))
-                        except Exception as exc:
+                        except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
                             return {"ok": False, "error": f"Некорректный JSON в arguments_json: {exc}"}, None
                         if not isinstance(loaded_args, dict):
                             return {"ok": False, "error": "arguments_json должен представлять JSON-объект {...}."}, None
                         parsed_epic_args = loaded_args
 
                 tool_meta = None
-                with contextlib.suppress(Exception):
+                try:
                     tool_meta = client.get_tool_meta(target_tool)
+                except Exception as exc:
+                    logger.warning("epic_get_tool_meta_failed tool=%s (%s)", target_tool, type(exc).__name__, exc_info=True)
                 is_ro, _safety_why = classify_epic_mcp_tool_safety(target_tool, tool_meta)
                 if mcp_policy == "confirm_writes" and not is_ro and confirm_fn is not None:
                     approved = bool(confirm_fn(f"epic_mcp_call_tool ({target_tool})", parsed_epic_args))
@@ -4326,7 +4364,8 @@ def check_uproject_plugin_enabled(root: Path, plugin_name: str) -> bool:
         return False
     try:
         data = read_json(uproj)
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+        logger.warning("check_uproject_plugin_read_failed file=%s (%s)", uproj.name, type(exc).__name__, exc_info=True)
         return False
     for pl in data.get("Plugins") or []:
         if isinstance(pl, dict) and pl.get("Name") == plugin_name:
@@ -4471,7 +4510,8 @@ def collect_ue_log_tail(root: Path, max_lines: int = 80) -> str:
     log_file = candidates[0]
     try:
         lines = _read_tail_log_lines(log_file)
-    except Exception:
+    except (OSError, UnicodeError, ValueError) as exc:
+        logger.warning("collect_ue_log_tail_failed file=%s (%s)", log_file.name, type(exc).__name__, exc_info=True)
         return ""
     err_lines = [ln.strip() for ln in lines if _UE_LOG_ERR_RE.search(ln)]
     out_parts: list[str] = [f"Файл лога UE: {log_file.relative_to(root).as_posix()}"]
@@ -4486,7 +4526,8 @@ def collect_ue_log_tail(root: Path, max_lines: int = 80) -> str:
 def _parse_bridge_meta(raw_bytes: bytes) -> tuple[int, int]:
     try:
         text = raw_bytes.decode("utf-8-sig", errors="replace")
-    except Exception:
+    except (AttributeError, UnicodeDecodeError, TypeError) as exc:
+        logger.debug("parse_bridge_meta_failed (%s)", type(exc).__name__)
         return (1, 1)
     m_proto = re.search(r"^BRIDGE_PROTOCOL_VERSION\s*=\s*(\d+)", text, re.M)
     m_rev = re.search(r"^BRIDGE_REVISION\s*=\s*(\d+)", text, re.M)
@@ -4522,6 +4563,7 @@ def install_ue_bridge(root: Path, base_dir: Path, ue_execute_python: bool = Fals
     src_bridge = base_dir / "ue_editor_bridge.py"
     bridge_bytes = embedded_bytes
     used_source = "embedded"
+    bridge_sync_warning = ""
     if src_bridge.is_file() and not is_reparse_or_link(src_bridge):
         disk_bytes = src_bridge.read_bytes()
         disk_ver = _parse_bridge_meta(disk_bytes)
@@ -4529,8 +4571,14 @@ def install_ue_bridge(root: Path, base_dir: Path, ue_execute_python: bool = Fals
             bridge_bytes = disk_bytes
             used_source = "disk"
         elif disk_ver < embedded_ver:
-            with contextlib.suppress(Exception):
+            try:
                 atomic_write(src_bridge, embedded_bytes)
+            except Exception as exc:
+                logger.error("install_ue_bridge_sync_local_failed (%s)", type(exc).__name__, exc_info=True)
+                bridge_sync_warning = (
+                    f"Не удалось обновить локальный {src_bridge.name} ({type(exc).__name__}); "
+                    "в проект установлена встроенная версия."
+                )
 
     dst_bridge = py_dir / "ue_editor_bridge.py"
     atomic_write(dst_bridge, bridge_bytes)
@@ -4562,7 +4610,7 @@ def install_ue_bridge(root: Path, base_dir: Path, ue_execute_python: bool = Fals
             "installed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         },
     )
-    return {
+    out = {
         "bridge_path": dst_bridge.relative_to(root_resolved).as_posix(),
         "init_path": init_path.relative_to(root_resolved).as_posix(),
         "init_status": init_status,
@@ -4571,6 +4619,9 @@ def install_ue_bridge(root: Path, base_dir: Path, ue_execute_python: bool = Fals
         "revision": installed_rev,
         "source": used_source,
     }
+    if bridge_sync_warning:
+        out["warning"] = bridge_sync_warning
+    return out
 
 
 def read_bridge_state(root: Path) -> dict | None:
@@ -4580,7 +4631,8 @@ def read_bridge_state(root: Path) -> dict | None:
     try:
         data = read_json(state_path)
         return data if isinstance(data, dict) else None
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+        logger.debug("read_bridge_state_failed (%s)", type(exc).__name__)
         return None
 
 
@@ -4951,14 +5003,16 @@ def execute_script_offline(
                     if result_path.is_file():
                         try:
                             res = read_json(result_path)
-                        except Exception:
+                        except (OSError, json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+                            logger.warning("offline_ue_final_result_read_failed (%s)", type(exc).__name__, exc_info=True)
                             res = None
                     break
                 time.sleep(0.5)
 
             if res is None:
                 if proc.poll() is None:
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(OSError):
+                        # Процесс UE мог уже завершиться к моменту вызова terminate().
                         proc.terminate()
                     res = {
                         "ok": False,
@@ -4980,9 +5034,11 @@ def execute_script_offline(
                 while proc.poll() is None and time.time() < wait_end:
                     time.sleep(0.25)
         finally:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError):
+                # Временный файл-обёртка уже удалён или занят; уборка безопасна.
                 wrapper_path.unlink(missing_ok=True)
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError):
+                # Временный файл результата уже удалён или занят; уборка безопасна.
                 result_path.unlink(missing_ok=True)
 
     ok = bool(res.get("ok"))
@@ -5799,6 +5855,7 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
                 pending_attachments.append(parsed)
                 added += 1
             except Exception as exc:
+                logger.warning("add_attachment_failed (%s)", type(exc).__name__)
                 errors.append(str(exc))
         render_attachments()
         if added:
@@ -6218,7 +6275,11 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
         try:
             proj_root = active_project_root(load_settings(base_dir))
             scripts = list_project_scripts(proj_root)
-        except Exception:
+        except ValueError as exc:
+            logger.debug("refresh_scripts_list_no_project (%s)", type(exc).__name__)
+            scripts = []
+        except Exception as exc:
+            logger.warning("refresh_scripts_list_failed (%s)", type(exc).__name__, exc_info=True)
             scripts = []
         script_combo["values"] = scripts
         if prefer_script and prefer_script in scripts:
@@ -6310,7 +6371,17 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
             try:
                 proj_root, notice, status_text, info, epic_info, exp_proto, exp_rev = _collect_bridge_probe_snapshot()
                 _apply_bridge_probe_snapshot(proj_root, notice, status_text, info, epic_info, exp_proto, exp_rev)
-            except Exception:
+            except ValueError as exc:
+                logger.debug("refresh_bridge_status_no_project (%s)", type(exc).__name__)
+                bridge_status_var.set("UE 5.8: выберите проект")
+            except Exception as exc:
+                log_once(
+                    f"refresh_bridge_status_sync_failed:{type(exc).__name__}",
+                    "refresh_bridge_status_sync_failed (%s)",
+                    type(exc).__name__,
+                    level=logging.WARNING,
+                    exc_info=True,
+                )
                 bridge_status_var.set("UE 5.8: выберите проект")
             return
 
@@ -6337,9 +6408,21 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
                         bridge_poll_state["rerun"] = False
                         refresh_bridge_status(async_probe=True)
 
-                with contextlib.suppress(Exception):
+                # Закрытие окна Tk или остановка цикла событий ожидаемо прерывают root.after.
+                with contextlib.suppress(tk.TclError, RuntimeError):
                     root.after(0, on_done)
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, ValueError):
+                    logger.debug("refresh_bridge_status_async_no_project (%s)", type(exc).__name__)
+                else:
+                    log_once(
+                        f"refresh_bridge_status_async_failed:{type(exc).__name__}",
+                        "refresh_bridge_status_async_failed (%s)",
+                        type(exc).__name__,
+                        level=logging.WARNING,
+                        exc_info=True,
+                    )
+
                 def on_err():
                     bridge_poll_state["in_flight"] = False
                     if req_gen == bridge_poll_state["gen"]:
@@ -6348,7 +6431,8 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
                         bridge_poll_state["rerun"] = False
                         refresh_bridge_status(async_probe=True)
 
-                with contextlib.suppress(Exception):
+                # Закрытие окна Tk или остановка цикла событий ожидаемо прерывают root.after.
+                with contextlib.suppress(tk.TclError, RuntimeError):
                     root.after(0, on_err)
 
         threading.Thread(target=probe_worker, daemon=True).start()
@@ -6400,26 +6484,44 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
                 return
             allow_exec = bool(cur.get("ue_execute_python", False))
             res = install_ue_bridge(proj_root, base_dir, ue_execute_python=allow_exec)
+            bridge_warning = str(res.get("warning") or "").strip()
+            msg_lines = [
+                f"✓ Мост UE 5.8 установлен: {res['bridge_path']} и {res['init_path']} "
+                f"(отдельный токен UE_BRIDGE_TOKEN сохранён в .env; ue_execute_python={'Вкл' if allow_exec else 'Выкл'})."
+            ]
+            if bridge_warning:
+                msg_lines.append(f"⚠ {bridge_warning}")
             chat_history.append({
                 "role": "system",
-                "text": (
-                    f"✓ Мост UE 5.8 установлен: {res['bridge_path']} и {res['init_path']} "
-                    f"(отдельный токен UE_BRIDGE_TOKEN сохранён в .env; ue_execute_python={'Вкл' if allow_exec else 'Выкл'})."
-                ),
+                "text": "\n".join(msg_lines),
                 "ts": time.strftime("%H:%M"),
             })
             save_chat_history(proj_root, chat_history)
             render_chat_feed()
             refresh_bridge_status(async_probe=True, force_rerun=True)
-            status_var.set("Мост UE 5.8 установлен в Content/Python/.")
-            extra_msg = "\n\nТак как Unreal Editor сейчас открыт, один раз перезапустите его, чтобы мост активировался." if editor_is_running() else ""
-            messagebox.showinfo(
-                "Мост Unreal Engine 5.8",
-                f"Файлы моста установлены в {res['bridge_path']} и {res['init_path']}.\n"
-                f"Локальный токен UE_BRIDGE_TOKEN настроен в .env.{extra_msg}",
-                parent=root,
+            status_var.set(
+                f"Мост UE 5.8 установлен; предупреждение: {bridge_warning}"
+                if bridge_warning
+                else "Мост UE 5.8 установлен в Content/Python/."
             )
+            extra_msg = "\n\nТак как Unreal Editor сейчас открыт, один раз перезапустите его, чтобы мост активировался." if editor_is_running() else ""
+            if bridge_warning:
+                messagebox.showwarning(
+                    "Мост Unreal Engine 5.8",
+                    f"Файлы моста установлены в {res['bridge_path']} и {res['init_path']}.\n"
+                    f"Локальный токен UE_BRIDGE_TOKEN настроен в .env.\n\n"
+                    f"Предупреждение: {bridge_warning}{extra_msg}",
+                    parent=root,
+                )
+            else:
+                messagebox.showinfo(
+                    "Мост Unreal Engine 5.8",
+                    f"Файлы моста установлены в {res['bridge_path']} и {res['init_path']}.\n"
+                    f"Локальный токен UE_BRIDGE_TOKEN настроен в .env.{extra_msg}",
+                    parent=root,
+                )
         except Exception as exc:
+            logger.error("install_bridge_now_failed (%s)", type(exc).__name__, exc_info=True)
             messagebox.showerror("Мост UE 5.8", str(exc), parent=root)
 
     def start_script_thread(

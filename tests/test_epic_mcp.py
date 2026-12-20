@@ -1,6 +1,7 @@
 """Unit-тесты второго канала Epic Unreal MCP (Этапы 1–4) для ai_agent.py."""
 from __future__ import annotations
 
+import base64
 import contextvars
 import http.server
 import importlib.util
@@ -2966,7 +2967,57 @@ class ExceptionHandlingAuditTests(unittest.TestCase):
                     tname = ast.unparse(node.type)
                     self.assertNotIn("BaseException", tname, f"BaseException в {p}:{node.lineno}")
 
-        # 2. В ai_agent.py (и исходнике, и собранном файле) нет except Exception/BaseException: pass|continue
+        # 2. В ai_agent.py (и исходнике, и собранном файле):
+        #    - нет except Exception/BaseException: pass|continue;
+        #    - нет contextlib.suppress(Exception/BaseException);
+        #    - любой широкий except Exception (без raise/status_var/messagebox/ошибки-словаря) обязан логировать,
+        #      кроме явного списка самозащиты подсистемы логирования (Filter/Formatter не могут вызывать logger).
+        logging_self_guard_allowlist = {
+            "_safe_obj_text": "Вызов logger внутри безопасного преобразования аргументов лога вызвал бы рекурсию",
+            "_safe_fallback_log_message": "Построение резервного сообщения лога при отказе форматирования без рекурсии",
+            "MaskingFilter.filter": "Фильтр logging не имеет права логировать сам себя при ошибке форматирования",
+            "_MaskingFormatter._apply_mask": "Форматер logging защищает выдачу маски без повторного входа в logger",
+            "_MaskingFormatter.format": "Форматер logging при сбое обязан вернуть безопасную строку без рекурсии",
+            "_MaskingFormatter.formatException": "Форматер traceback в logging не может вызывать logger при ошибке",
+        }
+
+        def _handler_has_action_or_log(body_nodes: list[ast.AST]) -> bool:
+            mod = ast.Module(body=body_nodes, type_ignores=[])
+            for sub in ast.walk(mod):
+                if isinstance(sub, ast.Raise):
+                    return True
+                if isinstance(sub, ast.Call):
+                    fn_src = ast.unparse(sub.func)
+                    if (
+                        "logger." in fn_src
+                        or fn_src.startswith("logger")
+                        or fn_src == "log_once"
+                        or fn_src.endswith(".log_once")
+                        or "messagebox." in fn_src
+                        or "status_var.set" in fn_src
+                        or "bridge_status_var.set" in fn_src
+                    ):
+                        return True
+                if isinstance(sub, ast.Dict):
+                    for k, v in zip(sub.keys, sub.values):
+                        if (
+                            isinstance(k, ast.Constant)
+                            and k.value == "ok"
+                            and isinstance(v, ast.Constant)
+                            and v.value is False
+                        ):
+                            return True
+            return False
+
+        def _enclosing_qualname(target_node: ast.AST, parents_map: dict[ast.AST, ast.AST]) -> str:
+            parts: list[str] = []
+            cur = target_node
+            while cur in parents_map:
+                cur = parents_map[cur]
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    parts.append(cur.name)
+            return ".".join(reversed(parts))
+
         targets = [repo_root / "src" / "python" / "ai_agent.py"]
         agent_file = Path(getattr(agent, "__file__", ""))
         if agent_file.is_file() and agent_file.resolve() != targets[0].resolve():
@@ -2974,7 +3025,26 @@ class ExceptionHandlingAuditTests(unittest.TestCase):
 
         for target in targets:
             tree = ast.parse(target.read_text(encoding="utf-8"), filename=str(target))
+            parents_map: dict[ast.AST, ast.AST] = {}
+            for parent in ast.walk(tree):
+                for child in ast.iter_child_nodes(parent):
+                    parents_map[child] = parent
+
+            matched_allowlist: set[str] = set()
             for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    fn = node.func
+                    is_suppress = (
+                        (isinstance(fn, ast.Attribute) and fn.attr == "suppress")
+                        or (isinstance(fn, ast.Name) and fn.id == "suppress")
+                    )
+                    if is_suppress:
+                        arg_names = [ast.unparse(a) for a in node.args]
+                        if any(a in ("Exception", "BaseException") for a in arg_names):
+                            self.fail(
+                                f"Запрещённый contextlib.suppress({', '.join(arg_names)}) в {target}:{node.lineno}"
+                            )
+
                 if isinstance(node, ast.ExceptHandler):
                     tname = ast.unparse(node.type) if node.type else ""
                     body = node.body
@@ -2982,6 +3052,28 @@ class ExceptionHandlingAuditTests(unittest.TestCase):
                     only_cont = len(body) == 1 and isinstance(body[0], ast.Continue)
                     if (only_pass or only_cont) and tname in ("Exception", "BaseException", ""):
                         self.fail(f"Тихое подавление в {target}:{node.lineno} (except {tname})")
+
+                    is_broad = node.type is None or (
+                        isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
+                    ) or (
+                        isinstance(node.type, ast.Tuple)
+                        and any(isinstance(el, ast.Name) and el.id in ("Exception", "BaseException") for el in node.type.elts)
+                    )
+                    if is_broad and not _handler_has_action_or_log(body):
+                        qname = _enclosing_qualname(node, parents_map)
+                        if qname in logging_self_guard_allowlist:
+                            matched_allowlist.add(qname)
+                        else:
+                            self.fail(
+                                f"Широкий except {tname or '<bare>'} без logger/raise/UI/error-dict "
+                                f"в {target}:{node.lineno} ({qname or '<module>'})"
+                            )
+
+            self.assertEqual(
+                matched_allowlist,
+                set(logging_self_guard_allowlist.keys()),
+                f"Устаревшие записи в allowlist для {target}",
+            )
 
     def test_category_a_cleanup_suppresses_concrete_errors_safely(self):
         import ast
@@ -3162,6 +3254,288 @@ class ExceptionHandlingAuditTests(unittest.TestCase):
                     scripts_empty = agent.list_project_scripts(root)
             self.assertEqual(scripts_empty, [])
             self.assertTrue(any("ERROR" in m and "list_project_scripts_all_failed count=2" in m for m in cm_all.output))
+
+    def test_json_recursion_error_200k_levels_handled_safely(self):
+        # 200 000 уровней вложенности вызывают RecursionError в json.loads, а не JSONDecodeError.
+        deep_arr = ("[" * 200_000) + ("]" * 200_000)
+        deep_obj = ('{"a":' * 200_000) + "1" + ("}" * 200_000)
+
+        # 1. parse_json_reply: оба try/except (прямой json.loads и блок {...})
+        with self.assertLogs(agent.logger, level="DEBUG") as cm_arr:
+            res_arr = agent.parse_json_reply(deep_arr)
+        self.assertEqual(res_arr["reply"], deep_arr)
+        self.assertTrue(any("parse_json_reply_direct_failed" in m and "RecursionError" in m for m in cm_arr.output))
+
+        prefixed_obj = "prefix " + deep_obj
+        with self.assertLogs(agent.logger, level="WARNING") as cm_obj:
+            res_obj = agent.parse_json_reply(prefixed_obj)
+        self.assertEqual(res_obj["reply"], prefixed_obj)
+        self.assertTrue(any("RecursionError" in m for m in cm_obj.output))
+
+        # 2. _parse_mcp_sse_payload: глубокое событие пропускается с warning, следующее валидное читается
+        sse_raw = f"data: {deep_obj}\n\n" + 'data: {"jsonrpc":"2.0","id":7,"result":{"ok":true}}\n\n'
+        with self.assertLogs(agent.logger, level="WARNING") as cm_sse:
+            ev = agent._parse_mcp_sse_payload(sse_raw, req_id=7)
+        self.assertEqual(ev["result"]["ok"], True)
+        self.assertTrue(any("RecursionError" in m and "epic_mcp_sse_event_parse_failed" in m for m in cm_sse.output))
+
+        # 3. _normalize_call_result: глубокий JSON в тексте инструмента перехватывается с debug и возвращается текст
+        norm_client = agent.EpicMcpClient(endpoint_url="http://127.0.0.1:8000/mcp")
+        with self.assertLogs(agent.logger, level="DEBUG") as cm_norm:
+            norm = norm_client._normalize_call_result({"content": [{"type": "text", "text": deep_obj}]})
+        self.assertIn("text", norm)
+        self.assertTrue(any("RecursionError" in m and "epic_mcp_result_not_json" in m for m in cm_norm.output))
+
+        # 4. EpicMcpClient._send_http при HTTP 400 с глубоким JSON-телом не роняет RecursionError, а поднимает EpicMcpError
+        class DeepErrHttpHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                body = deep_obj.encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = _ThreadedHttpServer(("127.0.0.1", 0), DeepErrHttpHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        endpoint = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+        old_proxies = {k: os.environ.pop(k) for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy") if k in os.environ}
+        try:
+            client = agent.EpicMcpClient(endpoint_url=endpoint, timeout=5.0)
+            with self.assertLogs(agent.logger, level="DEBUG") as cm_http:
+                with self.assertRaises(agent.EpicMcpError) as ctx:
+                    client._send_http({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            self.assertEqual(ctx.exception.http_status, 400)
+            self.assertTrue(any("epic_mcp_error_body_not_json" in m and "RecursionError" in m for m in cm_http.output))
+        finally:
+            os.environ.update(old_proxies)
+            agent._HTTP_KEEPALIVE_POOL.invalidate(endpoint)
+            srv.shutdown()
+            srv.server_close()
+
+    def test_t8_b2_replaced_suppress_and_narrowed_handlers_assert_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "GameProj"
+            base_dir = root / "agent_dir"
+            proj.mkdir()
+            base_dir.mkdir()
+            (proj / "GameProj.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+
+            # 1. Сбой обновления локального ue_editor_bridge.py: логируется ERROR и возвращается warning
+            local_bridge = base_dir / "ue_editor_bridge.py"
+            local_bridge.write_text("BRIDGE_PROTOCOL_VERSION = 1\nBRIDGE_REVISION = 1\n", encoding="utf-8")
+            orig_atomic_write = agent.atomic_write
+
+            def fail_local_bridge_write(path_arg, data_arg):
+                if Path(path_arg).resolve() == local_bridge.resolve():
+                    raise PermissionError("read-only local bridge")
+                return orig_atomic_write(path_arg, data_arg)
+
+            fake_bridge_b64 = base64.b64encode(b"BRIDGE_PROTOCOL_VERSION = 2\nBRIDGE_REVISION = 9\n").decode("ascii")
+            fake_init_b64 = base64.b64encode(b"import ue_editor_bridge\n").decode("ascii")
+            with (
+                mock.patch.object(agent, "UE_BRIDGE_PY_B64", fake_bridge_b64),
+                mock.patch.object(agent, "INIT_UNREAL_PY_B64", fake_init_b64),
+                mock.patch.object(agent, "atomic_write", side_effect=fail_local_bridge_write),
+            ):
+                with self.assertLogs(agent.logger, level="ERROR") as cm_bridge:
+                    inst_res = agent.install_ue_bridge(proj, base_dir)
+            self.assertIn("warning", inst_res)
+            self.assertIn("ue_editor_bridge.py", inst_res["warning"])
+            self.assertTrue((proj / "Content" / "Python" / "ue_editor_bridge.py").is_file())
+            self.assertTrue(any("install_ue_bridge_sync_local_failed" in m for m in cm_bridge.output))
+
+            # 2. load_chat_history / check_uproject_plugin_enabled / collect_ue_log_tail / _parse_bridge_meta / read_bridge_state
+            hist_dir = proj / agent.META_DIR
+            hist_dir.mkdir(parents=True, exist_ok=True)
+            (hist_dir / agent.CHAT_HISTORY_FILE).write_text("{broken json", encoding="utf-8")
+            with self.assertLogs(agent.logger, level="WARNING") as cm_hist:
+                self.assertEqual(agent.load_chat_history(proj), [])
+            self.assertTrue(any("load_chat_history_failed" in m for m in cm_hist.output))
+
+            (proj / "GameProj.uproject").write_text("{broken uproject", encoding="utf-8")
+            with self.assertLogs(agent.logger, level="WARNING") as cm_uproj:
+                self.assertFalse(agent.check_uproject_plugin_enabled(proj, "PythonScriptPlugin"))
+            self.assertTrue(any("check_uproject_plugin_read_failed" in m for m in cm_uproj.output))
+
+            log_dir = proj / "Saved" / "Logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_fp = log_dir / "GameProj.log"
+            log_fp.write_text("LogTemp: ok\n", encoding="utf-8")
+            with mock.patch.object(agent, "_read_tail_log_lines", side_effect=OSError("locked by UE")):
+                with self.assertLogs(agent.logger, level="WARNING") as cm_log:
+                    self.assertEqual(agent.collect_ue_log_tail(proj), "")
+            self.assertTrue(any("collect_ue_log_tail_failed" in m for m in cm_log.output))
+
+            with self.assertLogs(agent.logger, level="DEBUG") as cm_meta:
+                self.assertEqual(agent._parse_bridge_meta(None), (1, 1))
+            self.assertTrue(any("parse_bridge_meta_failed" in m for m in cm_meta.output))
+
+            (hist_dir / agent.BRIDGE_STATE_FILE).write_text("{broken state", encoding="utf-8")
+            with self.assertLogs(agent.logger, level="DEBUG") as cm_state:
+                self.assertIsNone(agent.read_bridge_state(proj))
+            self.assertTrue(any("read_bridge_state_failed" in m for m in cm_state.output))
+
+        # 3. _read_gemini_sse_response при сбое on_progress пишет warning и не прерывает поток
+        agent._LOG_ONCE_COUNTS.pop("sse_on_progress_failed", None)
+        sse_stream = io.BytesIO(
+            b'data: {"candidates":[{"content":{"parts":[{"text":"SSE hello"}]}}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+
+        def broken_on_progress(_stage, _t, _o):
+            raise RuntimeError("progress widget destroyed")
+
+        with self.assertLogs(agent.logger, level="WARNING") as cm_prog:
+            raw_sse = agent._read_gemini_sse_response(sse_stream, on_progress=broken_on_progress)
+        decoded_sse = json.loads(raw_sse.decode("utf-8"))
+        self.assertEqual(decoded_sse["candidates"][0]["content"]["parts"][0]["text"], "SSE hello")
+        self.assertTrue(any("sse_on_progress_failed" in m for m in cm_prog.output))
+
+        # 4. get_preloaded_context при сбое read_skill("") пишет warning
+        fake_client = agent.EpicMcpClient(endpoint_url="http://127.0.0.1:8000/mcp")
+        with (
+            mock.patch.object(
+                fake_client,
+                "list_toolsets_summary",
+                return_value={"ok": True, "data": [{"name": "actors", "description": "Actors"}]},
+            ),
+            mock.patch.object(fake_client, "read_skill", side_effect=agent.EpicMcpError("skills disabled")),
+            self.assertLogs(agent.logger, level="WARNING") as cm_skills,
+        ):
+            preloaded = fake_client.get_preloaded_context()
+        self.assertIn("actors", preloaded)
+        self.assertTrue(any("epic_preload_read_skills_failed" in m for m in cm_skills.output))
+
+        # 5. _collect_mcp_function_declarations при сбое list_bridge_tools пишет warning
+        with tempfile.TemporaryDirectory() as tmp3:
+            root3 = Path(tmp3)
+            with (
+                mock.patch.object(
+                    agent,
+                    "probe_ue_bridge_status",
+                    return_value={"enabled": True, "status": "bridge_ready", "protocol": 2},
+                ),
+                mock.patch.object(agent, "list_bridge_tools", side_effect=OSError("bridge offline")),
+                self.assertLogs(agent.logger, level="WARNING") as cm_btools,
+            ):
+                decls, _bprobe, _eprobe = agent._collect_mcp_function_declarations(
+                    root3,
+                    root3,
+                    epic_enabled=False,
+                    bridge_enabled=True,
+                )
+        self.assertTrue(isinstance(decls, list) and len(decls) > 0)
+        self.assertTrue(any("bridge_list_tools_failed" in m for m in cm_btools.output))
+
+        # 6. request_gemini_mcp_loop при сбоях on_step и get_tool_meta пишет warning и доводит цикл до ответа
+        class ToolCallThenReplyHandler(http.server.BaseHTTPRequestHandler):
+            req_idx = 0
+
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_POST(self):
+                ToolCallThenReplyHandler.req_idx += 1
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                if ToolCallThenReplyHandler.req_idx == 1:
+                    payload = {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "functionCall": {
+                                                "name": "epic_mcp_call_tool",
+                                                "args": {
+                                                    "tool_name": "broken_meta_tool",
+                                                    "arguments_json": "{}",
+                                                },
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                else:
+                    payload = {"candidates": [{"content": {"parts": [{"text": "Loop finished"}]}}]}
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv2 = _ThreadedHttpServer(("127.0.0.1", 0), ToolCallThenReplyHandler)
+        threading.Thread(target=srv2.serve_forever, daemon=True).start()
+        base_url2 = f"http://127.0.0.1:{srv2.server_address[1]}/v1beta"
+        old_proxies = {k: os.environ.pop(k) for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy") if k in os.environ}
+        try:
+            with tempfile.TemporaryDirectory() as tmp4:
+                root4 = Path(tmp4)
+                base_dir4 = root4 / "_agent"
+                proj4 = root4 / "Proj4"
+                base_dir4.mkdir()
+                proj4.mkdir()
+                (proj4 / "Proj4.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+
+                class MetaFailClient:
+                    def list_tools(self):
+                        return [{"name": "broken_meta_tool", "description": "test tool", "inputSchema": {"type": "object"}}]
+
+                    def get_preloaded_context(self):
+                        return ""
+
+                    def get_tool_meta(self, _name):
+                        raise RuntimeError("meta lookup crashed")
+
+                    def call_epic_tool(self, _name, _args):
+                        return {"ok": True, "summary": "done"}
+
+                def broken_on_step(_msg):
+                    raise RuntimeError("ui step label gone")
+
+                with (
+                    mock.patch.object(
+                        agent,
+                        "probe_epic_mcp_status",
+                        return_value={"enabled": True, "status": "ready", "url": "http://127.0.0.1:8000/mcp"},
+                    ),
+                    mock.patch.object(agent, "get_epic_mcp_client", return_value=MetaFailClient()),
+                    self.assertLogs(agent.logger, level="WARNING") as cm_loop,
+                ):
+                    res_loop = agent.request_gemini_mcp_loop(
+                        "AIzaSyTestKey1234567890",
+                        "gemini-4-hydrogen",
+                        "Proj4",
+                        proj4,
+                        base_dir4,
+                        [],
+                        "Привет",
+                        False,
+                        on_step=broken_on_step,
+                        endpoint_base=base_url2,
+                        epic_mcp_enabled=True,
+                        bridge_channel_enabled=False,
+                    )
+                self.assertEqual(res_loop["reply"], "Loop finished")
+                self.assertTrue(any("mcp_on_step_failed" in m for m in cm_loop.output))
+                self.assertTrue(any("epic_get_tool_meta_failed" in m for m in cm_loop.output))
+        finally:
+            os.environ.update(old_proxies)
+            agent._HTTP_KEEPALIVE_POOL.invalidate(base_url2)
+            srv2.shutdown()
+            srv2.server_close()
 
 
 if __name__ == "__main__":
