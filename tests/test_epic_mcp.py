@@ -2561,6 +2561,89 @@ class LoggingInfrastructureTests(unittest.TestCase):
             self.assertIn("~/Documents/UnrealProject/Config.ini", text)
             self.assertIn("RuntimeError", text)
 
+    def test_format_templates_do_not_drop_records_or_trigger_handle_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_file = root / "spy_agent.log"
+            api_secret = "AIzaSyTemplateSecret123456"
+            opaque_secret = "opaque-secret-token-xyz-99"
+            handle_errors: list[logging.LogRecord] = []
+
+            class _SpyRotatingHandler(agent._SafeRotatingFileHandler):
+                def handleError(self, record):  # noqa: N802
+                    handle_errors.append(record)
+
+            flt = agent.MaskingFilter(home_dir=root / "home")
+            fmt = agent._MaskingFormatter(agent.LOG_FORMAT, mask_fn=flt.mask_text)
+            handler = _SpyRotatingHandler(
+                str(log_file),
+                maxBytes=agent.LOG_MAX_BYTES,
+                backupCount=agent.LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            handler.setLevel(logging.INFO)
+            handler.addFilter(flt)
+            handler.setFormatter(fmt)
+
+            for old_h in list(agent.logger.handlers):
+                agent.logger.removeHandler(old_h)
+                with agent.contextlib.suppress(OSError, ValueError):
+                    old_h.close()
+            agent.logger.setLevel(logging.INFO)
+            agent.logger.propagate = False
+            agent.logger.addHandler(handler)
+
+            try:
+                agent.logger.warning("URL https://example.com/models?key=%s&alt=sse", opaque_secret)
+                agent.logger.warning("Param key=%s", api_secret)
+                agent.logger.warning("x-goog-api-key: %s", opaque_secret)
+                agent.logger.warning("Bearer %s", opaque_secret)
+                agent.logger.info("Normal formatted step=%d tool=%s ratio=50%%", 3, "ue_ping")
+                handler.flush()
+            finally:
+                agent.logger.removeHandler(handler)
+                handler.close()
+
+            self.assertEqual(handle_errors, [])
+            content = log_file.read_text(encoding="utf-8")
+            self.assertIn("URL https://example.com/models?key=***&alt=sse", content)
+            self.assertIn("Param key=AIza***", content)
+            self.assertIn("x-goog-api-key: ***", content)
+            self.assertIn("Bearer ***", content)
+            self.assertIn("Normal formatted step=3 tool=ue_ping ratio=50%", content)
+            self.assertNotIn(opaque_secret, content)
+            self.assertNotIn(api_secret, content)
+
+    def test_home_dir_computed_once_and_bridge_token_default_none(self):
+        import inspect
+
+        sig_filter = inspect.signature(agent.MaskingFilter.__init__)
+        self.assertIsNone(sig_filter.parameters["bridge_token"].default)
+        sig_setup = inspect.signature(agent.setup_logging)
+        self.assertIsNone(sig_setup.parameters["bridge_token"].default)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "Users" / "CachedHome"
+            fake_home.mkdir(parents=True)
+            with mock.patch("pathlib.Path.home", return_value=fake_home) as home_mock:
+                flt = agent.MaskingFilter()
+                self.assertEqual(home_mock.call_count, 1)
+                for idx in range(5):
+                    rec = logging.LogRecord(
+                        "ue_ai_agent",
+                        logging.INFO,
+                        __file__,
+                        1,
+                        "iter=%d path=%s",
+                        (idx, fake_home / "Proj" / "file.txt"),
+                        None,
+                    )
+                    self.assertTrue(flt.filter(rec))
+                    self.assertEqual(rec.args, ())
+                    self.assertIn("~/Proj/file.txt", rec.msg)
+                    self.assertNotIn("CachedHome", rec.msg)
+                self.assertEqual(home_mock.call_count, 1)
+
     def test_request_id_contextvar_and_copy_context_thread(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_dir = Path(tmp) / "logs"

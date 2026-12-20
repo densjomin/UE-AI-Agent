@@ -118,7 +118,7 @@ def request_context(req_id: str | None = None):
         _REQUEST_ID_VAR.reset(token)
 
 
-def mask_api_key(text: str, api_key: str = "") -> str:
+def mask_api_key(text: str, api_key: str | None = None) -> str:
     out = str(text or "")
     if not out:
         return out
@@ -132,10 +132,43 @@ def mask_api_key(text: str, api_key: str = "") -> str:
     return out
 
 
+def _compute_home_candidates(home_dir: Path | str | None = None) -> tuple[str, ...]:
+    home_candidates: set[str] = set()
+    home_obj: Path | None = None
+    if home_dir is not None:
+        home_raw = str(home_dir).strip()
+        if len(home_raw) > 1 and home_raw not in ("/", "~"):
+            home_candidates.add(home_raw)
+            home_candidates.add(home_raw.replace("\\", "/"))
+        with contextlib.suppress(OSError, RuntimeError):
+            home_obj = Path(home_dir)
+    else:
+        with contextlib.suppress(OSError, RuntimeError):
+            home_obj = Path.home()
+
+    if home_obj is not None:
+        raw_s = str(home_obj)
+        if len(raw_s) > 1 and raw_s not in ("/", "~"):
+            home_candidates.add(raw_s)
+            home_candidates.add(raw_s.replace("\\", "/"))
+        with contextlib.suppress(OSError, RuntimeError):
+            res_s = str(home_obj.resolve())
+            if len(res_s) > 1 and res_s not in ("/", "~"):
+                home_candidates.add(res_s)
+                home_candidates.add(res_s.replace("\\", "/"))
+        with contextlib.suppress(OSError, RuntimeError):
+            posix_s = home_obj.as_posix()
+            if len(posix_s) > 1 and posix_s not in ("/", "~"):
+                home_candidates.add(posix_s)
+
+    return tuple(sorted(home_candidates, key=len, reverse=True))
+
+
 def mask_secrets(
     text: str,
     extra_secrets: tuple[str, ...] | list[str] = (),
     home_dir: Path | str | None = None,
+    home_candidates: tuple[str, ...] | list[str] | None = None,
 ) -> str:
     out = mask_api_key(text)
     if not out:
@@ -156,37 +189,13 @@ def mask_secrets(
             repl = "AIza***" if secret_val.startswith("AIza") else "***"
             out = out.replace(secret_val, repl)
 
-    home_candidates: set[str] = set()
-    home_obj: Path | None = None
-    if home_dir is not None:
-        home_raw = str(home_dir).strip()
-        if len(home_raw) > 1 and home_raw not in ("/", "~"):
-            home_candidates.add(home_raw)
-            home_candidates.add(home_raw.replace("\\", "/"))
-        with contextlib.suppress(OSError, RuntimeError):
-            home_obj = Path(home_dir)
-    else:
-        with contextlib.suppress(OSError, RuntimeError):
-            home_obj = Path.home()
-
-    if home_obj is not None:
-        for cand_path in (home_obj,):
-            raw_s = str(cand_path)
-            if len(raw_s) > 1 and raw_s not in ("/", "~"):
-                home_candidates.add(raw_s)
-                home_candidates.add(raw_s.replace("\\", "/"))
-            with contextlib.suppress(OSError, RuntimeError):
-                res_s = str(cand_path.resolve())
-                if len(res_s) > 1 and res_s not in ("/", "~"):
-                    home_candidates.add(res_s)
-                    home_candidates.add(res_s.replace("\\", "/"))
-            with contextlib.suppress(OSError, RuntimeError):
-                posix_s = cand_path.as_posix()
-                if len(posix_s) > 1 and posix_s not in ("/", "~"):
-                    home_candidates.add(posix_s)
-
-    for h_str in sorted(home_candidates, key=len, reverse=True):
-        if h_str in out:
+    resolved_homes = (
+        tuple(home_candidates)
+        if home_candidates is not None
+        else _compute_home_candidates(home_dir)
+    )
+    for h_str in resolved_homes:
+        if h_str and h_str in out:
             out = out.replace(h_str, "~")
     return out
 
@@ -197,7 +206,7 @@ class MaskingFilter(logging.Filter):
     def __init__(
         self,
         extra_secrets: list[str] | tuple[str, ...] | None = None,
-        bridge_token: str = "",
+        bridge_token: str | None = None,
         home_dir: Path | str | None = None,
     ) -> None:
         super().__init__()
@@ -210,7 +219,7 @@ class MaskingFilter(logging.Filter):
                 s = str(item or "").strip()
                 if s and s not in self._secrets:
                     self._secrets.append(s)
-        self._home_dir = home_dir
+        self._home_candidates = _compute_home_candidates(home_dir)
 
     def add_secret(self, value: str) -> None:
         clean = str(value or "").strip()
@@ -225,35 +234,17 @@ class MaskingFilter(logging.Filter):
             return tuple(self._secrets)
 
     def mask_text(self, text: str) -> str:
-        return mask_secrets(text, extra_secrets=self._snapshot_secrets(), home_dir=self._home_dir)
-
-    def _mask_value(self, val):
-        if isinstance(val, str):
-            return self.mask_text(val)
-        if isinstance(val, Path):
-            return self.mask_text(str(val))
-        if isinstance(val, tuple):
-            return tuple(self._mask_value(x) for x in val)
-        if isinstance(val, list):
-            return [self._mask_value(x) for x in val]
-        if isinstance(val, dict):
-            return {k: self._mask_value(v) for k, v in val.items()}
-        return val
+        return mask_secrets(
+            text,
+            extra_secrets=self._snapshot_secrets(),
+            home_candidates=self._home_candidates,
+        )
 
     def filter(self, record: logging.LogRecord) -> bool:
         if not getattr(record, "request_id", None):
             record.request_id = get_request_id()
-        if isinstance(record.msg, str):
-            record.msg = self.mask_text(record.msg)
-        elif isinstance(record.msg, Path):
-            record.msg = self.mask_text(str(record.msg))
-        if record.args:
-            if isinstance(record.args, dict):
-                record.args = {k: self._mask_value(v) for k, v in record.args.items()}
-            elif isinstance(record.args, tuple):
-                record.args = tuple(self._mask_value(v) for v in record.args)
-            else:
-                record.args = self._mask_value(record.args)
+        record.msg = self.mask_text(record.getMessage())
+        record.args = ()
         if isinstance(record.exc_text, str):
             record.exc_text = self.mask_text(record.exc_text)
         if isinstance(record.stack_info, str):
@@ -313,7 +304,7 @@ def setup_logging(
     base_dir: Path | None = None,
     *,
     log_dir: Path | None = None,
-    bridge_token: str = "",
+    bridge_token: str | None = None,
     extra_secrets: list[str] | tuple[str, ...] | None = None,
     home_dir: Path | str | None = None,
 ) -> Path | None:
