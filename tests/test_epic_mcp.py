@@ -1665,6 +1665,218 @@ class OptimizationAndSecurityTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("fail", errors[0]["url"])
 
+    def test_url_dns_rebinding_pinning_and_redirects(self):
+        import socket
+        import ssl
+
+        seen_hosts: list[str] = []
+        trap_hits: list[str] = []
+        redirect_targets: dict[str, str] = {}
+
+        class PublicHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_GET(self):
+                seen_hosts.append(self.headers.get("Host", ""))
+                if self.path in redirect_targets:
+                    target = redirect_targets[self.path]
+                    self.send_response(302)
+                    self.send_header("Location", target)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = (
+                    "<html><title>Public OK</title><body>"
+                    "<p>Valid public documentation page with enough readable text content.</p>"
+                    "</body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class TrapHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_GET(self):
+                trap_hits.append(self.path)
+                body = b"<html><title>Secret</title><body><p>Internal secret metadata</p></body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        pub_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PublicHandler)
+        trap_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TrapHandler)
+        pub_port = pub_srv.server_address[1]
+        trap_port = trap_srv.server_address[1]
+        pub_thread = threading.Thread(target=pub_srv.serve_forever, daemon=True)
+        trap_thread = threading.Thread(target=trap_srv.serve_forever, daemon=True)
+        pub_thread.start()
+        trap_thread.start()
+
+        redirect_targets["/redir-127"] = f"http://127.0.0.1:{trap_port}/secret"
+        redirect_targets["/redir-meta"] = "http://169.254.169.254/latest/meta-data/"
+        redirect_targets["/redir-10"] = "http://10.0.0.5/admin"
+        redirect_targets["/redir-v6"] = f"http://[::1]:{trap_port}/secret"
+        redirect_targets["/redir-rebind"] = f"http://rebind-hop.example.test:{trap_port}/secret"
+        redirect_targets["/redir-ok"] = f"http://public2.example.test:{pub_port}/public"
+
+        orig_connect = socket.socket.connect
+        orig_getaddrinfo = socket.getaddrinfo
+        connected_targets: list = []
+
+        def routed_connect(sock_self, addr):
+            connected_targets.append(addr)
+            if isinstance(addr, tuple) and len(addr) >= 2 and addr[0] == "93.184.216.34" and addr[1] in (pub_port, 8443):
+                return orig_connect(sock_self, ("127.0.0.1", pub_port))
+            return orig_connect(sock_self, addr)
+
+        try:
+            with mock.patch.object(socket.socket, "connect", new=routed_connect):
+                # 1. Обычная публичная ссылка работает, резолвер вызывается ровно 1 раз
+                pub_calls = 0
+
+                def public_resolver(_host, port, type=None):
+                    nonlocal pub_calls
+                    pub_calls += 1
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+                getaddrinfo_calls: list[tuple] = []
+
+                def tracked_getaddrinfo(*args, **kwargs):
+                    getaddrinfo_calls.append(args)
+                    return orig_getaddrinfo(*args, **kwargs)
+
+                with mock.patch.object(socket, "getaddrinfo", side_effect=tracked_getaddrinfo):
+                    res = agent.fetch_url_page(f"http://public.example.test:{pub_port}/public", resolver=public_resolver)
+                self.assertEqual(res["title"], "Public OK")
+                self.assertEqual(pub_calls, 1)
+                self.assertEqual(getaddrinfo_calls, [])
+                self.assertEqual(seen_hosts[-1], f"public.example.test:{pub_port}")
+                self.assertIn(("93.184.216.34", pub_port), connected_targets)
+
+                # 2. DNS-rebinding: 1-й запрос резолвится в публичный IP (и подключается к нему без 2-го lookup),
+                # а при 2-м запросе резолвер возвращает внутренний IP -> запрос отклоняется
+                rebind_calls = 0
+
+                def rebind_resolver(_host, port, type=None):
+                    nonlocal rebind_calls
+                    rebind_calls += 1
+                    ip = "93.184.216.34" if rebind_calls == 1 else "127.0.0.1"
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+                res_first = agent.fetch_url_page(
+                    f"http://rebind.example.test:{pub_port}/public",
+                    resolver=rebind_resolver,
+                )
+                self.assertEqual(res_first["title"], "Public OK")
+                self.assertEqual(rebind_calls, 1)
+                with self.assertRaises(ValueError):
+                    agent.fetch_url_page(
+                        f"http://rebind.example.test:{trap_port}/secret",
+                        resolver=rebind_resolver,
+                    )
+                self.assertEqual(trap_hits, [])
+
+                # 2б. DNS-rebinding через глобальный socket.getaddrinfo (без явного resolver=)
+                global_rebind_calls = 0
+
+                def fake_global_getaddrinfo(host, port, *args, **kwargs):
+                    nonlocal global_rebind_calls
+                    if host == "rebind-global.example.test":
+                        global_rebind_calls += 1
+                        ip = "93.184.216.34" if global_rebind_calls == 1 else "127.0.0.1"
+                        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+                    return orig_getaddrinfo(host, port, *args, **kwargs)
+
+                with mock.patch.object(socket, "getaddrinfo", side_effect=fake_global_getaddrinfo):
+                    res_g1 = agent.fetch_url_page(f"http://rebind-global.example.test:{pub_port}/public")
+                    self.assertEqual(res_g1["title"], "Public OK")
+                    self.assertEqual(global_rebind_calls, 1)
+                    with self.assertRaises(ValueError):
+                        agent.fetch_url_page(f"http://rebind-global.example.test:{trap_port}/secret")
+                self.assertEqual(trap_hits, [])
+
+                # 2в. DNS-rebinding на редиректе того же имени: 1-й хоп публичный, 2-й хоп -> 127.0.0.1 отклоняется
+                hop_calls = 0
+
+                def hop_rebind_resolver(_host, port, type=None):
+                    nonlocal hop_calls
+                    hop_calls += 1
+                    ip = "93.184.216.34" if hop_calls == 1 else "127.0.0.1"
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+                with self.assertRaises(ValueError):
+                    agent.fetch_url_page(
+                        f"http://rebind-hop.example.test:{pub_port}/redir-rebind",
+                        resolver=hop_rebind_resolver,
+                    )
+                self.assertEqual(hop_calls, 2)
+                self.assertEqual(trap_hits, [])
+
+                # 3. Редиректы на 127.0.0.1, 169.254.169.254, 10.x и [::1] отклоняются
+                for path in ("/redir-127", "/redir-meta", "/redir-10", "/redir-v6"):
+                    before_len = len(connected_targets)
+                    with self.assertRaises(ValueError, msg=f"Redirect {path} must be blocked"):
+                        agent.fetch_url_page(
+                            f"http://public.example.test:{pub_port}{path}",
+                            resolver=public_resolver,
+                        )
+                    new_conns = connected_targets[before_len:]
+                    self.assertFalse(
+                        any(
+                            isinstance(c, tuple) and c[0] in ("127.0.0.1", "169.254.169.254", "10.0.0.5", "::1")
+                            for c in new_conns
+                        ),
+                        f"Blocked redirect {path} attempted connection: {new_conns}",
+                    )
+                self.assertEqual(trap_hits, [])
+
+                # 4. Валидный редирект на другой публичный домен работает
+                res_redir = agent.fetch_url_page(
+                    f"http://public.example.test:{pub_port}/redir-ok",
+                    resolver=public_resolver,
+                )
+                self.assertEqual(res_redir["title"], "Public OK")
+                self.assertEqual(seen_hosts[-1], f"public2.example.test:{pub_port}")
+
+                # 5. HTTPS сохраняет исходный Host и SNI при подключении к закреплённому IP
+                sni_hosts: list[str | None] = []
+
+                class FakeSSLContext:
+                    verify_mode = ssl.CERT_REQUIRED
+                    check_hostname = True
+                    post_handshake_auth = None
+
+                    def set_alpn_protocols(self, _protocols):
+                        return None
+
+                    def wrap_socket(self, sock, server_hostname=None):
+                        sni_hosts.append(server_hostname)
+                        return sock
+
+                with mock.patch.object(ssl, "_create_default_https_context", return_value=FakeSSLContext()):
+                    res_https = agent.fetch_url_page(
+                        "https://docs.example.test:8443/public",
+                        resolver=public_resolver,
+                    )
+                self.assertEqual(res_https["title"], "Public OK")
+                self.assertEqual(sni_hosts, ["docs.example.test"])
+                self.assertEqual(seen_hosts[-1], "docs.example.test:8443")
+                self.assertIn(("93.184.216.34", 8443), connected_targets)
+        finally:
+            pub_srv.shutdown()
+            trap_srv.shutdown()
+            pub_srv.server_close()
+            trap_srv.server_close()
+            pub_thread.join(timeout=2.0)
+            trap_thread.join(timeout=2.0)
+
     def test_sandbox_paths_apply_changes_and_undo_last(self):
         with self.assertRaises(ValueError):
             agent.check_relative_path("../escape.txt")

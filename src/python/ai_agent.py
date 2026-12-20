@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import copy
 import difflib
+import errno
 import functools
 import hashlib
 import http.client
@@ -21,6 +22,7 @@ import queue
 import re
 import secrets
 import socket
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -1558,7 +1560,13 @@ def _is_public_ip(ip_obj) -> bool:
     )
 
 
-def validate_public_http_url(raw_url: str, resolver=None) -> str:
+def _build_direct_sockaddrs(ip_obj, port: int) -> list[tuple]:
+    if ip_obj.version == 6:
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", (str(ip_obj), port, 0, 0))]
+    return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (str(ip_obj), port))]
+
+
+def _resolve_public_http_target(raw_url: str, resolver=None) -> tuple[str, list[tuple]]:
     parsed = urllib.parse.urlsplit((raw_url or "").strip())
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
@@ -1568,6 +1576,7 @@ def validate_public_http_url(raw_url: str, resolver=None) -> str:
         raise ValueError("В ссылке отсутствует домен или адрес.")
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         raise ValueError(f"Локальный адрес заблокирован: {host}")
+    port = parsed.port or (443 if scheme == "https" else 80)
     try:
         ip_direct = ipaddress.ip_address(host)
     except ValueError:
@@ -1575,15 +1584,16 @@ def validate_public_http_url(raw_url: str, resolver=None) -> str:
     if ip_direct is not None:
         if not _is_public_ip(ip_direct):
             raise ValueError(f"Частный или локальный IP заблокирован: {host}")
-        return parsed.geturl()
+        return parsed.geturl(), _build_direct_sockaddrs(ip_direct, port)
 
     resolve_fn = resolver or socket.getaddrinfo
     try:
-        infos = resolve_fn(host, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+        infos = resolve_fn(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ValueError(f"Не удалось определить адрес сайта {host}: {exc}") from exc
     if not infos:
         raise ValueError(f"Сайт не найден по DNS: {host}")
+    pinned_infos: list[tuple] = []
     for info in infos:
         addr_str = info[4][0].split("%", 1)[0]
         try:
@@ -1592,16 +1602,200 @@ def validate_public_http_url(raw_url: str, resolver=None) -> str:
             continue
         if not _is_public_ip(ip_obj):
             raise ValueError(f"Ссылка ведёт на локальный/закрытый IP ({addr_str}) и заблокирована.")
-    return parsed.geturl()
+        family = info[0] or (socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET)
+        socktype = info[1] or socket.SOCK_STREAM
+        proto = info[2]
+        raw_sockaddr = info[4]
+        if len(raw_sockaddr) >= 2 and not raw_sockaddr[1]:
+            sockaddr = (raw_sockaddr[0], port, *raw_sockaddr[2:])
+        else:
+            sockaddr = raw_sockaddr
+        pinned_infos.append((family, socktype, proto, "", sockaddr))
+    if not pinned_infos:
+        raise ValueError(f"Сайт не найден по DNS: {host}")
+    return parsed.geturl(), pinned_infos
+
+
+def validate_public_http_url(raw_url: str, resolver=None) -> str:
+    clean_url, _ = _resolve_public_http_target(raw_url, resolver=resolver)
+    return clean_url
+
+
+def _assert_sockaddr_is_public(sockaddr) -> None:
+    addr_str = str(sockaddr[0]).split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(addr_str)
+    except ValueError as exc:
+        raise ValueError(f"Некорректный IP для подключения: {addr_str}") from exc
+    if not _is_public_ip(ip_obj):
+        raise ValueError(f"Ссылка ведёт на локальный/закрытый IP ({addr_str}) и заблокирована.")
+
+
+def _connect_to_pinned_infos(
+    pinned_infos: list[tuple],
+    timeout,
+    source_address=None,
+) -> socket.socket:
+    if not pinned_infos:
+        raise ValueError("Отсутствуют проверенные IP-адреса для подключения.")
+    last_err: OSError | None = None
+    for family, socktype, proto, _canon, sockaddr in pinned_infos:
+        _assert_sockaddr_is_public(sockaddr)
+        sock = None
+        try:
+            sock = socket.socket(family, socktype or socket.SOCK_STREAM, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError as opt_err:
+                if opt_err.errno != errno.ENOPROTOOPT:
+                    raise
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.close()
+    if last_err is not None:
+        raise last_err
+    raise ValueError("Отсутствуют проверенные IP-адреса для подключения.")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(
+        self,
+        host,
+        port=None,
+        timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address=None,
+        blocksize=8192,
+        *,
+        pinned_infos: list[tuple] | None = None,
+        resolver=None,
+    ) -> None:
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address, blocksize=blocksize)
+        self._pinned_infos = list(pinned_infos) if pinned_infos else []
+        self._resolver = resolver
+
+    def _ensure_pinned_infos(self) -> list[tuple]:
+        if not self._pinned_infos:
+            scheme_port = self.port or 80
+            host_url = f"http://[{self.host}]:{scheme_port}/" if ":" in str(self.host) else f"http://{self.host}:{scheme_port}/"
+            _, self._pinned_infos = _resolve_public_http_target(host_url, resolver=self._resolver)
+        return self._pinned_infos
+
+    def connect(self) -> None:
+        infos = self._ensure_pinned_infos()
+        self.sock = _connect_to_pinned_infos(infos, self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host,
+        port=None,
+        timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address=None,
+        *,
+        context=None,
+        blocksize=8192,
+        pinned_infos: list[tuple] | None = None,
+        resolver=None,
+    ) -> None:
+        super().__init__(
+            host,
+            port=port,
+            timeout=timeout,
+            source_address=source_address,
+            context=context,
+            blocksize=blocksize,
+        )
+        self._pinned_infos = list(pinned_infos) if pinned_infos else []
+        self._resolver = resolver
+
+    def _ensure_pinned_infos(self) -> list[tuple]:
+        if not self._pinned_infos:
+            scheme_port = self.port or 443
+            host_url = f"https://[{self.host}]:{scheme_port}/" if ":" in str(self.host) else f"https://{self.host}:{scheme_port}/"
+            _, self._pinned_infos = _resolve_public_http_target(host_url, resolver=self._resolver)
+        return self._pinned_infos
+
+    def connect(self) -> None:
+        infos = self._ensure_pinned_infos()
+        self.sock = _connect_to_pinned_infos(infos, self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, debuglevel: int = 0, resolver=None) -> None:
+        super().__init__(debuglevel=debuglevel)
+        self._resolver = resolver
+
+    def http_open(self, req):
+        pinned = getattr(req, "_pinned_addrinfos", None)
+        if not pinned:
+            _, pinned = _resolve_public_http_target(req.full_url, resolver=self._resolver)
+            setattr(req, "_pinned_addrinfos", pinned)
+        resolver = self._resolver
+
+        def _make_conn(host, **kwargs):
+            return _PinnedHTTPConnection(host, pinned_infos=pinned, resolver=resolver, **kwargs)
+
+        return self.do_open(_make_conn, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, debuglevel: int = 0, context=None, check_hostname=None, resolver=None) -> None:
+        super().__init__(debuglevel=debuglevel, context=context, check_hostname=check_hostname)
+        self._resolver = resolver
+
+    def https_open(self, req):
+        pinned = getattr(req, "_pinned_addrinfos", None)
+        if not pinned:
+            _, pinned = _resolve_public_http_target(req.full_url, resolver=self._resolver)
+            setattr(req, "_pinned_addrinfos", pinned)
+        resolver = self._resolver
+        ctx = self._context
+        if ctx is None and self._check_hostname is not None:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = bool(self._check_hostname)
+
+        def _make_conn(host, **kwargs):
+            kwargs.pop("check_hostname", None)
+            return _PinnedHTTPSConnection(host, context=ctx, pinned_infos=pinned, resolver=resolver, **kwargs)
+
+        return self.do_open(_make_conn, req)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_redirections = 5
 
+    def __init__(self, resolver=None) -> None:
+        self._resolver = resolver
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urllib.parse.urljoin(req.full_url, newurl)
-        validate_public_http_url(target)
-        return super().redirect_request(req, fp, code, msg, headers, target)
+        try:
+            clean_target, target_infos = _resolve_public_http_target(target, resolver=self._resolver)
+        except ValueError:
+            with contextlib.suppress(AttributeError, OSError, http.client.HTTPException):
+                fp.close()
+            raise
+        new_req = super().redirect_request(req, fp, code, msg, headers, clean_target)
+        if new_req is not None:
+            setattr(new_req, "_pinned_addrinfos", target_infos)
+        return new_req
 
 
 class _ReadableHTMLParser(HTMLParser):
@@ -1690,7 +1884,7 @@ def extract_html_text(html_text: str) -> tuple[str, str]:
 
 
 def fetch_url_page(raw_url: str, opener=None, resolver=None) -> dict:
-    clean_url = validate_public_http_url(raw_url, resolver=resolver)
+    clean_url, pinned_infos = _resolve_public_http_target(raw_url, resolver=resolver)
     req = urllib.request.Request(
         clean_url,
         headers={
@@ -1700,11 +1894,18 @@ def fetch_url_page(raw_url: str, opener=None, resolver=None) -> dict:
         },
         method="GET",
     )
-    http_opener = opener or urllib.request.build_opener(_SafeRedirectHandler())
+    setattr(req, "_pinned_addrinfos", pinned_infos)
+    http_opener = opener or urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _SafeRedirectHandler(resolver=resolver),
+        _PinnedHTTPHandler(resolver=resolver),
+        _PinnedHTTPSHandler(resolver=resolver),
+    )
     try:
         with http_opener.open(req, timeout=URL_READ_TIMEOUT) as resp:
             final_url = resp.geturl() or clean_url
-            validate_public_http_url(final_url, resolver=resolver)
+            if opener is not None and final_url != clean_url:
+                validate_public_http_url(final_url, resolver=resolver)
             ctype = (resp.headers.get("Content-Type") or "").lower()
             chunks: list[bytes] = []
             total = 0
