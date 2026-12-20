@@ -2936,5 +2936,233 @@ class LoggingInfrastructureTests(unittest.TestCase):
                 srv.server_close()
 
 
+class ExceptionHandlingAuditTests(unittest.TestCase):
+    """Тесты шага T8-B: статический AST-контроль и категории A/B/C/D через assertLogs."""
+
+    def tearDown(self):
+        for h in list(agent.logger.handlers):
+            agent.logger.removeHandler(h)
+            try:
+                h.close()
+            except OSError:
+                pass
+        agent._ACTIVE_LOG_PATH = None
+        agent._ACTIVE_MASKING_FILTER = None
+        agent.logger.setLevel(logging.NOTSET)
+
+    def test_ast_no_bare_or_silent_except_in_agent(self):
+        import ast
+
+        repo_root = Path(__file__).resolve().parent.parent
+        py_files = sorted((repo_root / "src" / "python").glob("*.py"))
+        self.assertGreaterEqual(len(py_files), 3)
+
+        # 1. Во всех src/python/*.py нет голого except: и except BaseException
+        for p in py_files:
+            tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ExceptHandler):
+                    self.assertIsNotNone(node.type, f"Голый except в {p}:{node.lineno}")
+                    tname = ast.unparse(node.type)
+                    self.assertNotIn("BaseException", tname, f"BaseException в {p}:{node.lineno}")
+
+        # 2. В ai_agent.py (и исходнике, и собранном файле) нет except Exception/BaseException: pass|continue
+        targets = [repo_root / "src" / "python" / "ai_agent.py"]
+        agent_file = Path(getattr(agent, "__file__", ""))
+        if agent_file.is_file() and agent_file.resolve() != targets[0].resolve():
+            targets.append(agent_file)
+
+        for target in targets:
+            tree = ast.parse(target.read_text(encoding="utf-8"), filename=str(target))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ExceptHandler):
+                    tname = ast.unparse(node.type) if node.type else ""
+                    body = node.body
+                    only_pass = len(body) == 1 and isinstance(body[0], ast.Pass)
+                    only_cont = len(body) == 1 and isinstance(body[0], ast.Continue)
+                    if (only_pass or only_cont) and tname in ("Exception", "BaseException", ""):
+                        self.fail(f"Тихое подавление в {target}:{node.lineno} (except {tname})")
+
+    def test_category_a_cleanup_suppresses_concrete_errors_safely(self):
+        import ast
+
+        repo_root = Path(__file__).resolve().parent.parent
+        tree = ast.parse((repo_root / "src" / "python" / "ai_agent.py").read_text(encoding="utf-8"))
+        cleanup_suppress_found = False
+        poll_suppress_found = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "cleanup_temp_attachment":
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.With) and any("suppress" in ast.unparse(item.context_expr) for item in sub.items):
+                        cleanup_suppress_found = True
+            if isinstance(node, ast.FunctionDef) and node.name == "poll_drops":
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.With) and any("suppress" in ast.unparse(item.context_expr) for item in sub.items):
+                        poll_suppress_found = True
+        self.assertTrue(cleanup_suppress_found)
+        self.assertTrue(poll_suppress_found)
+
+    def test_category_b_optional_features_assert_logs_and_preserve_behavior(self):
+        # 1. safe_refresh_snapshot пишет warning и не роняет вызывающий код
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(agent, "create_chat_snapshot", side_effect=OSError("disk full")):
+                with self.assertLogs(agent.logger, level="WARNING") as cm:
+                    agent.safe_refresh_snapshot(root)
+                self.assertTrue(any("safe_refresh_snapshot_failed" in m for m in cm.output))
+
+            # 2. build_compact_mcp_context пишет warning при сбое чтения одного файла и продолжает работу
+            proj_dir = root / "Proj"
+            proj_dir.mkdir()
+            (proj_dir / "Proj.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+            (proj_dir / "AGENTS.md").write_text("# Agents", encoding="utf-8")
+
+            orig_read_text = Path.read_text
+
+            def flaky_read_text(self_path, *args, **kwargs):
+                if self_path.name == "AGENTS.md":
+                    raise OSError("locked file")
+                return orig_read_text(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", autospec=True, side_effect=flaky_read_text):
+                with self.assertLogs(agent.logger, level="WARNING") as cm2:
+                    ctx_str = agent.build_compact_mcp_context(proj_dir)
+                self.assertTrue(any("compact_mcp_context_read_failed" in m and "AGENTS.md" in m for m in cm2.output))
+                self.assertIn("Proj.uproject", ctx_str)
+
+        # 3. parse_json_reply при битом JSON пишет warning (без утечки текста) и возвращает reply-словарь
+        secret_prose = "TOP_SECRET_MODEL_PROSE {invalid: json}"
+        with self.assertLogs(agent.logger, level="WARNING") as cm3:
+            parsed = agent.parse_json_reply(secret_prose)
+        self.assertEqual(parsed["reply"], secret_prose)
+        self.assertTrue(any("parse_json_reply_fallback" in m for m in cm3.output))
+        self.assertFalse(any("TOP_SECRET_MODEL_PROSE" in m for m in cm3.output))
+
+        # 4. _parse_mcp_sse_payload при битом SSE-событии пишет warning и возвращает валидное событие
+        sse_raw = 'data: {bad json}\n\ndata: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+        with self.assertLogs(agent.logger, level="WARNING") as cm4:
+            ev = agent._parse_mcp_sse_payload(sse_raw, req_id=1)
+        self.assertEqual(ev["result"]["ok"], True)
+        self.assertTrue(any("epic_mcp_sse_event_parse_failed" in m for m in cm4.output))
+
+        # 5. Сбой предзагрузки Epic MCP пишет warning, а запрос к Gemini всё равно уходит и выполняется
+        class OkGeminiHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                body = json.dumps({"candidates": [{"content": {"parts": [{"text": "MCP ok after preload fail"}]}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = _ThreadedHttpServer(("127.0.0.1", 0), OkGeminiHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}/v1beta"
+        old_proxies = {k: os.environ.pop(k) for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy") if k in os.environ}
+        try:
+            with tempfile.TemporaryDirectory() as tmp2:
+                root2 = Path(tmp2)
+                base_dir = root2 / "_agent"
+                proj2 = root2 / "Proj2"
+                base_dir.mkdir()
+                proj2.mkdir()
+                (proj2 / "Proj2.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+
+                class BrokenPreloadClient:
+                    def list_tools(self):
+                        return []
+
+                    def get_preloaded_context(self):
+                        raise RuntimeError("epic preload crashed")
+
+                with (
+                    mock.patch.object(
+                        agent,
+                        "probe_epic_mcp_status",
+                        return_value={"enabled": True, "status": "ready", "url": "http://127.0.0.1:8000/mcp"},
+                    ),
+                    mock.patch.object(agent, "get_epic_mcp_client", return_value=BrokenPreloadClient()),
+                    self.assertLogs(agent.logger, level="WARNING") as cm5,
+                ):
+                    res = agent.request_gemini_mcp_loop(
+                        "AIzaSyTestKey1234567890",
+                        "gemini-4-hydrogen",
+                        "Proj2",
+                        proj2,
+                        base_dir,
+                        [],
+                        "Привет",
+                        False,
+                        endpoint_base=base_url,
+                        epic_mcp_enabled=True,
+                        bridge_channel_enabled=False,
+                    )
+                self.assertEqual(res["reply"], "MCP ok after preload fail")
+                self.assertTrue(any("epic_preload_failed" in m or "Epic MCP" in m for m in cm5.output))
+        finally:
+            os.environ.update(old_proxies)
+            agent._HTTP_KEEPALIVE_POOL.invalidate(base_url)
+            srv.shutdown()
+            srv.server_close()
+
+    def test_category_c_and_d_loops_and_all_failed_assert_logs(self):
+        # 1. Категория D в _decode_http_bytes: debug на неудачные кодировки + один warning при полном сбое
+        raw_bad = b"\x98\xfe\xff"
+        with self.assertLogs(agent.logger, level="DEBUG") as cm_dec:
+            decoded = agent._decode_http_bytes(raw_bad, "text/html; charset=unknown-charset-xyz")
+        self.assertIsInstance(decoded, str)
+        self.assertTrue(any("decode_http_charset_failed enc=unknown-charset-xyz" in m for m in cm_dec.output))
+        self.assertTrue(any("WARNING" in m and "decode_http_all_charsets_failed" in m for m in cm_dec.output))
+
+        # 2. Категория D и C в list_project_scripts:
+        # 2а. Частичный сбой stat() -> debug + warning со счётом, но рабочий скрипт возвращается
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "Scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "good.py").write_text("print('ok')\n", encoding="utf-8")
+            (scripts_dir / "bad.py").write_text("print('bad')\n", encoding="utf-8")
+
+            orig_stat = Path.stat
+
+            def partial_fail_stat(self_path, *args, **kwargs):
+                if (
+                    kwargs.get("follow_symlinks", True)
+                    and self_path.name == "bad.py"
+                    and self_path.parent == scripts_dir
+                ):
+                    raise PermissionError("access denied on bad.py")
+                return orig_stat(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "stat", autospec=True, side_effect=partial_fail_stat):
+                with self.assertLogs(agent.logger, level="DEBUG") as cm_part:
+                    scripts = agent.list_project_scripts(root)
+            self.assertEqual(scripts, ["Scripts/good.py"])
+            self.assertTrue(any("DEBUG" in m and "list_project_scripts_stat_failed file=bad.py" in m for m in cm_part.output))
+            self.assertTrue(any("WARNING" in m and "list_project_scripts_partial_failures count=1" in m for m in cm_part.output))
+
+            # 2б. Когда падают ВСЕ элементы -> ошибка категории C (ERROR)
+            def all_fail_stat(self_path, *args, **kwargs):
+                if (
+                    kwargs.get("follow_symlinks", True)
+                    and self_path.suffix == ".py"
+                    and self_path.parent == scripts_dir
+                ):
+                    raise PermissionError("access denied on all scripts")
+                return orig_stat(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "stat", autospec=True, side_effect=all_fail_stat):
+                with self.assertLogs(agent.logger, level="ERROR") as cm_all:
+                    scripts_empty = agent.list_project_scripts(root)
+            self.assertEqual(scripts_empty, [])
+            self.assertTrue(any("ERROR" in m and "list_project_scripts_all_failed count=2" in m for m in cm_all.output))
+
+
 if __name__ == "__main__":
     unittest.main()

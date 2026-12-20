@@ -1338,6 +1338,7 @@ def enable_windows_drag_drop(root, on_drop_cb) -> bool:
     try:
         import ctypes
         from ctypes import wintypes
+        import tkinter as tk
 
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         shell32 = ctypes.WinDLL("shell32", use_last_error=True)
@@ -1435,13 +1436,12 @@ def enable_windows_drag_drop(root, on_drop_cb) -> bool:
                     on_drop_cb(paths)
             except queue.Empty:
                 pass
-            except Exception:
-                pass
-            try:
+            except Exception as exc:
+                logger.warning("dnd_drop_failed (%s)", type(exc).__name__, exc_info=True)
+            with contextlib.suppress(tk.TclError, RuntimeError):
+                # Окно закрыто или интерпретатор завершает работу — повторный таймер Drag-and-Drop не нужен.
                 if root.winfo_exists():
                     root.after(80, poll_drops)
-            except Exception:
-                pass
 
         root._dnd_wndproc_ref = new_proc
         root._dnd_old_wndproc = old_proc
@@ -1632,11 +1632,16 @@ def _decode_http_bytes(raw: bytes, content_type: str) -> str:
     if m:
         encs.append(m.group(1).strip())
     encs.extend(["utf-8-sig", "utf-8", "cp1251"])
+    failed_encs = 0
     for enc in encs:
         try:
             return raw.decode(enc)
-        except Exception:
+        except (UnicodeDecodeError, LookupError) as exc:
+            failed_encs += 1
+            logger.debug("decode_http_charset_failed enc=%s (%s)", enc, type(exc).__name__)
             continue
+    if failed_encs:
+        logger.warning("decode_http_all_charsets_failed count=%d fallback=utf-8-replace", failed_encs)
     return raw.decode("utf-8", errors="replace")
 
 
@@ -2041,8 +2046,8 @@ def parse_json_reply(raw_text: str) -> dict:
         data = json.loads(cleaned)
         if isinstance(data, dict):
             return data
-    except Exception:
-        pass
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        logger.debug("parse_json_reply_direct_failed (%s)", type(exc).__name__)
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start != -1 and end > start:
@@ -2050,8 +2055,8 @@ def parse_json_reply(raw_text: str) -> dict:
             data = json.loads(cleaned[start : end + 1])
             if isinstance(data, dict):
                 return data
-        except Exception:
-            pass
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("parse_json_reply_fallback (%s) len=%d", type(exc).__name__, len(cleaned), exc_info=True)
     return {
         "reply": (raw_text or "").strip() or "Пустой ответ.",
         "planSteps": [],
@@ -2606,8 +2611,8 @@ def _parse_mcp_sse_payload(raw_text: str, req_id: int | str | None = None) -> di
             obj = json.loads(joined)
             if isinstance(obj, dict):
                 events.append(obj)
-        except Exception:
-            pass
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("epic_mcp_sse_event_parse_failed (%s) len=%d", type(exc).__name__, len(joined))
 
     for line in (raw_text or "").splitlines():
         clean = line.rstrip("\r")
@@ -2748,8 +2753,8 @@ class EpicMcpClient:
                 err_obj = json.loads(err_raw)
                 if isinstance(err_obj, dict) and isinstance(err_obj.get("error"), dict):
                     msg = str(err_obj["error"].get("message") or msg)
-            except Exception:
-                pass
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                logger.debug("epic_mcp_error_body_not_json status=%s (%s)", status, type(exc).__name__)
             raise EpicMcpError(f"Epic MCP HTTP {status}: {msg}", http_status=status)
 
         if not raw_bytes.strip():
@@ -3335,8 +3340,8 @@ def build_compact_mcp_context(root: Path) -> str:
                 rel = fp.relative_to(root).as_posix()
                 txt = fp.read_text(encoding="utf-8-sig", errors="replace")[:8000]
                 lines.append(f"\n=== {rel} ===\n{txt}")
-            except Exception:
-                pass
+            except (OSError, ValueError) as exc:
+                logger.warning("compact_mcp_context_read_failed file=%s (%s)", fp.name, type(exc).__name__, exc_info=True)
     return "\n".join(lines)
 
 
@@ -3565,8 +3570,10 @@ def request_gemini_mcp_loop(
             f"Канал 2 (Epic Unreal MCP) ПОДКЛЮЧЁН ({epic_probe.get('url')}). "
             "Доступны мета-инструменты epic_mcp_list_toolsets, epic_mcp_describe_toolset, epic_mcp_call_tool и epic_mcp_read_skill."
         )
-        with contextlib.suppress(Exception):
+        try:
             epic_catalog_note = get_epic_mcp_client(epic_mcp_url).get_preloaded_context()
+        except Exception as exc:
+            logger.warning("epic_preload_failed (%s)", type(exc).__name__, exc_info=True)
     else:
         epic_note = (
             f"Канал 2 (Epic Unreal MCP {epic_probe.get('url')}) сейчас недоступен (порт закрыт или плагины Unreal MCP / Toolset Registry не включены в UE 5.8)."
@@ -3780,8 +3787,8 @@ def request_gemini_mcp_loop(
                 res = call_bridge_tool(proj_root, base_dir, fn_name, fn_args, probe=bridge_probe)
                 if res.get("ok"):
                     return res, None
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("ue_get_output_log_bridge_failed (%s)", type(exc).__name__, exc_info=True)
             tail = collect_ue_log_tail(proj_root, max_lines=int(fn_args.get("max_lines") or 80))
             return {"ok": True, "mode": "local_fallback", "tail": tail or "Логи в Saved/Logs не найдены."}, None
 
@@ -4051,8 +4058,8 @@ def create_chat_snapshot(root: Path) -> tuple[Path, int]:
 def safe_refresh_snapshot(root: Path) -> None:
     try:
         create_chat_snapshot(root)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("safe_refresh_snapshot_failed (%s)", type(exc).__name__, exc_info=True)
 
 
 def request_chat_summary(
@@ -4376,6 +4383,8 @@ def list_project_scripts(root: Path) -> list[str]:
     if not scripts_dir.is_dir() or is_reparse_or_link(scripts_dir):
         return []
     found: list[tuple[int, str]] = []
+    seen_scripts = 0
+    failed_scripts = 0
     for cur, dirs, files in os.walk(scripts_dir):
         cur_path = Path(cur)
         dirs[:] = sorted(
@@ -4388,12 +4397,20 @@ def list_project_scripts(root: Path) -> list[str]:
             fp = cur_path / fname
             if fname.startswith((".", "_")) or fp.suffix.lower() != ".py" or is_reparse_or_link(fp):
                 continue
+            seen_scripts += 1
             try:
                 rel = fp.relative_to(root).as_posix()
                 mtime = fp.stat().st_mtime_ns
                 found.append((mtime, rel))
-            except Exception:
+            except (OSError, ValueError) as exc:
+                failed_scripts += 1
+                logger.debug("list_project_scripts_stat_failed file=%s (%s)", fname, type(exc).__name__)
                 continue
+    if failed_scripts:
+        if seen_scripts > 0 and not found:
+            logger.error("list_project_scripts_all_failed count=%d", failed_scripts)
+        else:
+            logger.warning("list_project_scripts_partial_failures count=%d", failed_scripts)
     found.sort(key=lambda pair: (-pair[0], pair[1]))
     return [rel for _mtime, rel in found]
 
@@ -4634,8 +4651,8 @@ def probe_ue_bridge_status(root: Path, base_dir: Path, *, quiet_poll: bool = Fal
                         }
                         logger.log(log_lvl, "bridge_probe status=%s %.3fs", res["status"], time.perf_counter() - started)
                         return res
-            except Exception:
-                pass
+            except (http.client.HTTPException, OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+                logger.debug("bridge_probe_health_failed (%s)", type(exc).__name__)
     invalidate_bridge_cache(root_resolved)
     res = (
         {"status": "editor_no_bridge", "installed": installed}
@@ -4920,8 +4937,14 @@ def execute_script_offline(
                     try:
                         res = read_json(result_path)
                         break
-                    except Exception:
-                        pass
+                    except (OSError, json.JSONDecodeError, ValueError) as exc:
+                        log_once(
+                            "offline_ue_result_read_retry",
+                            "offline_ue_result_read_retry (%s)",
+                            type(exc).__name__,
+                            level=logging.DEBUG,
+                            repeat_every=20,
+                        )
                 rc = proc.poll()
                 if rc is not None:
                     proc_code = rc
@@ -5438,8 +5461,11 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
         try:
             proj_root = active_project_root(load_settings(base_dir))
             chat_history.extend(load_chat_history(proj_root))
-        except Exception:
-            pass
+        except ValueError as exc:
+            logger.debug("reload_project_chat_no_project (%s)", type(exc).__name__)
+        except Exception as exc:
+            logger.error("reload_project_chat_failed (%s)", type(exc).__name__, exc_info=True)
+            status_var.set(f"Не удалось загрузить историю чата: {type(exc).__name__}")
         render_chat_feed(force_full=True)
         update_apply_button()
 
@@ -5491,14 +5517,21 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
         chat_history.clear()
         if note_text:
             chat_history.append({"role": "system", "text": note_text, "ts": time.strftime("%H:%M")})
+        chat_save_err = ""
         try:
             proj_root = active_project_root(load_settings(base_dir))
             save_chat_history(proj_root, chat_history)
-        except Exception:
-            pass
+        except ValueError as exc:
+            logger.debug("reset_chat_only_no_project (%s)", type(exc).__name__)
+        except Exception as exc:
+            logger.error("reset_chat_only_save_failed (%s)", type(exc).__name__, exc_info=True)
+            chat_save_err = type(exc).__name__
         render_chat_feed(force_full=True)
         update_apply_button()
-        status_var.set("Начат новый чат.")
+        if chat_save_err:
+            status_var.set(f"Начат новый чат (история не сохранена: {chat_save_err}).")
+        else:
+            status_var.set("Начат новый чат.")
 
     def start_new_chat_with_summary():
         save_cfg(quiet=True)
@@ -5639,8 +5672,9 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
         if persist:
             try:
                 save_cfg(quiet=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.error("save_cfg_failed (%s)", type(exc).__name__, exc_info=True)
+                status_var.set(f"Не удалось сохранить настройки: {type(exc).__name__}")
 
     thinking_var.trace_add("write", lambda *_a: update_thinking_ui(persist=True))
     think_combo.bind("<<ComboboxSelected>>", lambda _e: update_thinking_ui(persist=True))
@@ -5662,8 +5696,9 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
         if persist:
             try:
                 save_cfg(quiet=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.error("save_cfg_failed (%s)", type(exc).__name__, exc_info=True)
+                status_var.set(f"Не удалось сохранить настройки: {type(exc).__name__}")
 
     url_read_var.trace_add("write", lambda *_a: update_url_read_ui(persist=True))
     update_url_read_ui(persist=False)
@@ -5676,10 +5711,9 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
     def cleanup_temp_attachment(att: dict) -> None:
         if att.get("is_temp"):
-            try:
+            with contextlib.suppress(OSError):
+                # Временный файл вложения уже удалён или занят другим процессом; уборка безопасна.
                 Path(att["path"]).unlink(missing_ok=True)
-            except Exception:
-                pass
 
     def remove_attachment(att_id: str) -> None:
         kept: list[dict] = []
