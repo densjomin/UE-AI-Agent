@@ -2,6 +2,7 @@
 import base64
 import concurrent.futures
 import contextlib
+import contextvars
 import copy
 import difflib
 import functools
@@ -12,6 +13,8 @@ from html.parser import HTMLParser
 import io
 import ipaddress
 import json
+import logging
+import logging.handlers
 import os
 from pathlib import Path
 import queue
@@ -82,7 +85,37 @@ PRIVATE_KEY_TEXT_RE = re.compile(r"BEGIN [A-Z ]*PRIVATE KEY", re.I)
 GEMINI_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{8,}")
 URL_KEY_PARAM_RE = re.compile(r"([?&](?:key|api_key)=)[^&\s\x22\x27]+", re.I)
 HEADER_KEY_RE = re.compile(r"(x-goog-api-key\s*[:=]\s*[\x22\x27]?)[^\s\x22\x27,;]+", re.I)
+BEARER_TOKEN_RE = re.compile(r"(Authorization\s*[:=]\s*Bearer\s+|Bearer\s+)[^\s\x22\x27,;]+", re.I)
 MAX_CONTEXT_FILE = 512 * 1024
+
+LOG_MAX_BYTES = 1024 * 1024
+LOG_BACKUP_COUNT = 3
+LOG_FORMAT = "%(asctime)s %(levelname)s [%(request_id)s] %(name)s: %(message)s"
+
+logger = logging.getLogger("ue_ai_agent")
+_REQUEST_ID_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("ue_ai_agent_request_id", default="-")
+_LOG_SETUP_LOCK = threading.Lock()
+_ACTIVE_LOG_PATH: Path | None = None
+_ACTIVE_MASKING_FILTER: "MaskingFilter | None" = None
+_LOG_ONCE_LOCK = threading.Lock()
+_LOG_ONCE_COUNTS: dict[str, int] = {}
+
+
+def new_request_id() -> str:
+    return uuid4().hex[:10]
+
+
+def get_request_id() -> str:
+    return _REQUEST_ID_VAR.get("-")
+
+
+@contextlib.contextmanager
+def request_context(req_id: str | None = None):
+    token = _REQUEST_ID_VAR.set((req_id or "").strip() or new_request_id())
+    try:
+        yield _REQUEST_ID_VAR.get("-")
+    finally:
+        _REQUEST_ID_VAR.reset(token)
 
 
 def mask_api_key(text: str, api_key: str = "") -> str:
@@ -97,6 +130,305 @@ def mask_api_key(text: str, api_key: str = "") -> str:
         replacement = "AIza***" if clean_key.startswith("AIza") else "***"
         out = out.replace(clean_key, replacement)
     return out
+
+
+def mask_secrets(
+    text: str,
+    extra_secrets: tuple[str, ...] | list[str] = (),
+    home_dir: Path | str | None = None,
+) -> str:
+    out = mask_api_key(text)
+    if not out:
+        return out
+    out = BEARER_TOKEN_RE.sub(r"\1***", out)
+
+    secret_vals: set[str] = set()
+    for candidate in (
+        *(extra_secrets or ()),
+        os.environ.get("UE_BRIDGE_TOKEN", ""),
+        os.environ.get("GEMINI_API_KEY", ""),
+    ):
+        clean = str(candidate or "").strip()
+        if len(clean) >= 6:
+            secret_vals.add(clean)
+    for secret_val in sorted(secret_vals, key=len, reverse=True):
+        if secret_val in out:
+            repl = "AIza***" if secret_val.startswith("AIza") else "***"
+            out = out.replace(secret_val, repl)
+
+    home_candidates: set[str] = set()
+    home_obj: Path | None = None
+    if home_dir is not None:
+        home_raw = str(home_dir).strip()
+        if len(home_raw) > 1 and home_raw not in ("/", "~"):
+            home_candidates.add(home_raw)
+            home_candidates.add(home_raw.replace("\\", "/"))
+        with contextlib.suppress(OSError, RuntimeError):
+            home_obj = Path(home_dir)
+    else:
+        with contextlib.suppress(OSError, RuntimeError):
+            home_obj = Path.home()
+
+    if home_obj is not None:
+        for cand_path in (home_obj,):
+            raw_s = str(cand_path)
+            if len(raw_s) > 1 and raw_s not in ("/", "~"):
+                home_candidates.add(raw_s)
+                home_candidates.add(raw_s.replace("\\", "/"))
+            with contextlib.suppress(OSError, RuntimeError):
+                res_s = str(cand_path.resolve())
+                if len(res_s) > 1 and res_s not in ("/", "~"):
+                    home_candidates.add(res_s)
+                    home_candidates.add(res_s.replace("\\", "/"))
+            with contextlib.suppress(OSError, RuntimeError):
+                posix_s = cand_path.as_posix()
+                if len(posix_s) > 1 and posix_s not in ("/", "~"):
+                    home_candidates.add(posix_s)
+
+    for h_str in sorted(home_candidates, key=len, reverse=True):
+        if h_str in out:
+            out = out.replace(h_str, "~")
+    return out
+
+
+class MaskingFilter(logging.Filter):
+    """Фильтр логирования: добавляет request_id и маскирует секреты и домашний путь."""
+
+    def __init__(
+        self,
+        extra_secrets: list[str] | tuple[str, ...] | None = None,
+        bridge_token: str = "",
+        home_dir: Path | str | None = None,
+    ) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._secrets: list[str] = []
+        if bridge_token:
+            self._secrets.append(str(bridge_token).strip())
+        if extra_secrets:
+            for item in extra_secrets:
+                s = str(item or "").strip()
+                if s and s not in self._secrets:
+                    self._secrets.append(s)
+        self._home_dir = home_dir
+
+    def add_secret(self, value: str) -> None:
+        clean = str(value or "").strip()
+        if len(clean) < 6:
+            return
+        with self._lock:
+            if clean not in self._secrets:
+                self._secrets.append(clean)
+
+    def _snapshot_secrets(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._secrets)
+
+    def mask_text(self, text: str) -> str:
+        return mask_secrets(text, extra_secrets=self._snapshot_secrets(), home_dir=self._home_dir)
+
+    def _mask_value(self, val):
+        if isinstance(val, str):
+            return self.mask_text(val)
+        if isinstance(val, Path):
+            return self.mask_text(str(val))
+        if isinstance(val, tuple):
+            return tuple(self._mask_value(x) for x in val)
+        if isinstance(val, list):
+            return [self._mask_value(x) for x in val]
+        if isinstance(val, dict):
+            return {k: self._mask_value(v) for k, v in val.items()}
+        return val
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not getattr(record, "request_id", None):
+            record.request_id = get_request_id()
+        if isinstance(record.msg, str):
+            record.msg = self.mask_text(record.msg)
+        elif isinstance(record.msg, Path):
+            record.msg = self.mask_text(str(record.msg))
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {k: self._mask_value(v) for k, v in record.args.items()}
+            elif isinstance(record.args, tuple):
+                record.args = tuple(self._mask_value(v) for v in record.args)
+            else:
+                record.args = self._mask_value(record.args)
+        if isinstance(record.exc_text, str):
+            record.exc_text = self.mask_text(record.exc_text)
+        if isinstance(record.stack_info, str):
+            record.stack_info = self.mask_text(record.stack_info)
+        return True
+
+
+class _MaskingFormatter(logging.Formatter):
+    def __init__(self, fmt: str = LOG_FORMAT, datefmt: str | None = None, mask_fn=None) -> None:
+        super().__init__(fmt=fmt, datefmt=datefmt)
+        self._mask_fn = mask_fn
+
+    def _apply_mask(self, text: str) -> str:
+        return self._mask_fn(text) if self._mask_fn is not None else mask_secrets(text)
+
+    def formatException(self, ei) -> str:
+        return self._apply_mask(super().formatException(ei))
+
+    def format(self, record: logging.LogRecord) -> str:
+        if not getattr(record, "request_id", None):
+            record.request_id = get_request_id()
+        return self._apply_mask(super().format(record))
+
+
+class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """RotatingFileHandler с защитой от блокировки файла ротации на Windows."""
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except OSError:
+            # На Windows другой процесс (или редактор) может держать лог открытым при ротации;
+            # продолжаем писать в текущий файл без падения приложения.
+            if self.stream is None and not getattr(self, "delay", False):
+                with contextlib.suppress(OSError):
+                    self.stream = self._open()
+
+
+def resolve_log_path(base_dir: Path, settings: dict | None = None) -> Path:
+    cfg = settings
+    if cfg is None:
+        with contextlib.suppress(OSError, ValueError):
+            cfg = load_settings(Path(base_dir))
+    if isinstance(cfg, dict):
+        name = str(cfg.get("active_project") or "")
+        raw_proj = str((cfg.get("projects") or {}).get(name) or "")
+        if raw_proj:
+            with contextlib.suppress(OSError, ValueError):
+                # Если путь проекта недоступен на старте, используем каталог рядом с settings.json.
+                proj_root = Path(os.path.expandvars(raw_proj)).expanduser().resolve()
+                if proj_root.is_dir():
+                    return proj_root / META_DIR / "Логи" / "agent.log"
+    return Path(base_dir) / "agent.log"
+
+
+def setup_logging(
+    base_dir: Path | None = None,
+    *,
+    log_dir: Path | None = None,
+    bridge_token: str = "",
+    extra_secrets: list[str] | tuple[str, ...] | None = None,
+    home_dir: Path | str | None = None,
+) -> Path | None:
+    global _ACTIVE_LOG_PATH, _ACTIVE_MASKING_FILTER
+    raw_lvl = os.environ.get("UE_AI_AGENT_LOG_LEVEL", "INFO").strip().upper()
+    level_map = {
+        "DEBUG": logging.DEBUG,
+        "INFO": logging.INFO,
+        "WARNING": logging.WARNING,
+        "ERROR": logging.ERROR,
+    }
+    log_level = level_map.get(raw_lvl, logging.INFO)
+
+    collected_secrets: list[str] = []
+    if bridge_token:
+        collected_secrets.append(bridge_token)
+    if extra_secrets:
+        collected_secrets.extend(str(s) for s in extra_secrets if s)
+    if base_dir is not None:
+        with contextlib.suppress(OSError):
+            env_bridge = _read_env_var(Path(base_dir), "UE_BRIDGE_TOKEN")
+            if env_bridge:
+                collected_secrets.append(env_bridge)
+            env_gemini = _read_env_var(Path(base_dir), "GEMINI_API_KEY")
+            if env_gemini:
+                collected_secrets.append(env_gemini)
+
+    mask_filter = MaskingFilter(
+        extra_secrets=collected_secrets,
+        bridge_token=bridge_token,
+        home_dir=home_dir,
+    )
+    formatter = _MaskingFormatter(LOG_FORMAT, mask_fn=mask_filter.mask_text)
+
+    candidates: list[Path] = []
+    if log_dir is not None:
+        candidates.append(Path(log_dir) / "agent.log")
+    elif base_dir is not None:
+        candidates.append(resolve_log_path(Path(base_dir)))
+    temp_fallback = Path(tempfile.gettempdir()) / "ue_ai_agent" / "agent.log"
+    if temp_fallback not in candidates:
+        candidates.append(temp_fallback)
+
+    with _LOG_SETUP_LOCK:
+        for old_h in list(logger.handlers):
+            logger.removeHandler(old_h)
+            with contextlib.suppress(OSError, ValueError):
+                old_h.close()
+
+        logger.setLevel(log_level)
+        logger.propagate = False
+        _ACTIVE_MASKING_FILTER = mask_filter
+
+        handler: logging.Handler | None = None
+        chosen_path: Path | None = None
+        for cand in candidates:
+            with contextlib.suppress(OSError):
+                # Если основной каталог недоступен для записи, переходим на %TEMP% или NullHandler.
+                cand.parent.mkdir(parents=True, exist_ok=True)
+                handler = _SafeRotatingFileHandler(
+                    str(cand),
+                    maxBytes=LOG_MAX_BYTES,
+                    backupCount=LOG_BACKUP_COUNT,
+                    encoding="utf-8",
+                )
+                chosen_path = cand
+                break
+        if handler is None:
+            handler = logging.NullHandler()
+
+        handler.setLevel(log_level)
+        handler.addFilter(mask_filter)
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+        _ACTIVE_LOG_PATH = chosen_path
+        return chosen_path
+
+
+def log_once(key: str, msg: str, *args, level: int = logging.WARNING, repeat_every: int = 20, **kwargs) -> bool:
+    clean_key = str(key or msg)
+    with _LOG_ONCE_LOCK:
+        count = _LOG_ONCE_COUNTS.get(clean_key, 0) + 1
+        _LOG_ONCE_COUNTS[clean_key] = count
+    if count == 1 or (repeat_every > 0 and count % repeat_every == 0):
+        logger.log(level, msg, *args, **kwargs)
+        return True
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(msg, *args, **kwargs)
+    return False
+
+
+def _format_usage_log_suffix(body: dict | None) -> str:
+    if not isinstance(body, dict):
+        return ""
+    usage = body.get("usageMetadata")
+    if not isinstance(usage, dict):
+        return ""
+    parts: list[str] = []
+    if usage.get("promptTokenCount") is not None:
+        parts.append(f"prompt={usage['promptTokenCount']}")
+    if usage.get("candidatesTokenCount") is not None:
+        parts.append(f"out={usage['candidatesTokenCount']}")
+    if usage.get("thoughtsTokenCount") is not None:
+        parts.append(f"thoughts={usage['thoughtsTokenCount']}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def _bridge_headers(token: str, json_body: bool = False) -> dict[str, str]:
+    headers: dict[str, str] = {"Authorization": f"Bearer {token}"}
+    if json_body:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req_id = get_request_id()
+    if req_id and req_id != "-":
+        headers["X-Request-Id"] = req_id
+    return headers
 
 SNAPSHOT_AGENTS_FALLBACK = """# Память и старт в новом чате (UE 5.8)
 
@@ -1424,6 +1756,7 @@ def _read_gemini_sse_response(resp: http.client.HTTPResponse, on_progress=None) 
     out_chars = 0
     last_notify = 0.0
     last_error: dict | None = None
+    last_usage: dict | None = None
 
     def _emit(stage: str, force: bool = False) -> None:
         nonlocal last_notify
@@ -1437,7 +1770,7 @@ def _read_gemini_sse_response(resp: http.client.HTTPResponse, on_progress=None) 
             on_progress(stage, thought_chars, out_chars)
 
     def _flush_event() -> None:
-        nonlocal thought_chars, out_chars, last_error
+        nonlocal thought_chars, out_chars, last_error, last_usage
         if not data_lines:
             return
         joined = "\n".join(data_lines).strip()
@@ -1450,6 +1783,8 @@ def _read_gemini_sse_response(resp: http.client.HTTPResponse, on_progress=None) 
             return
         if not isinstance(obj, dict):
             return
+        if isinstance(obj.get("usageMetadata"), dict):
+            last_usage = obj["usageMetadata"]
         if isinstance(obj.get("error"), dict):
             last_error = obj["error"]
             return
@@ -1486,7 +1821,9 @@ def _read_gemini_sse_response(resp: http.client.HTTPResponse, on_progress=None) 
         raise RuntimeError(f"Ошибка Gemini API ({code}): {mask_api_key(msg)}")
 
     _emit("done", force=True)
-    synthesized = {"candidates": [{"content": {"parts": [{"text": "".join(text_chunks)}]}}]}
+    synthesized: dict = {"candidates": [{"content": {"parts": [{"text": "".join(text_chunks)}]}}]}
+    if last_usage is not None:
+        synthesized["usageMetadata"] = last_usage
     return json.dumps(synthesized, ensure_ascii=False).encode("utf-8")
 
 
@@ -1824,8 +2161,11 @@ def request_gemini_chat(
 
     payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     req_timeout = 240 if (thinking_enabled and (thinking_effort or "").upper() in ("HIGH", "XHIGH")) else 180
+    if _ACTIVE_MASKING_FILTER is not None and api_key:
+        _ACTIVE_MASKING_FILTER.add_secret(api_key)
     req_headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     has_proxy = any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"))
+    started = time.perf_counter()
     if not has_proxy:
         try:
             status_code, _hdrs, raw_resp = _HTTP_KEEPALIVE_POOL.request(
@@ -1838,17 +2178,21 @@ def request_gemini_chat(
                 on_stream_progress=on_progress,
             )
         except RuntimeError as exc:
+            logger.warning("gemini_chat model=%s failed %.2fs (%s)", model, time.perf_counter() - started, type(exc).__name__)
             raise RuntimeError(mask_api_key(str(exc), api_key)) from exc
         except (http.client.HTTPException, TimeoutError, OSError) as exc:
+            logger.warning("gemini_chat model=%s network_error %.2fs (%s)", model, time.perf_counter() - started, type(exc).__name__)
             raise RuntimeError(mask_api_key(f"Ошибка сети при запросе к Gemini API: {exc}", api_key)) from exc
         resp_text = raw_resp.decode("utf-8", errors="replace")
         if status_code == 429:
+            logger.warning("gemini_chat model=%s status=429 %.2fs", model, time.perf_counter() - started)
             raise RuntimeError(
                 "Превышен лимит запросов или квота Gemini API (429 RESOURCE_EXHAUSTED).\n"
                 "Подождите 1–2 минуты или проверьте лимиты ключа на https://ai.dev/rate-limit\n\n"
                 f"Ответ сервера:\n{mask_api_key(resp_text[:600], api_key)}"
             )
         if status_code >= 400:
+            logger.warning("gemini_chat model=%s status=%s %.2fs", model, status_code, time.perf_counter() - started)
             raise RuntimeError(mask_api_key(f"Ошибка Gemini API ({status_code}): {resp_text}", api_key))
         body = json.loads(resp_text)
     else:
@@ -1863,6 +2207,7 @@ def request_gemini_chat(
                 body = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
+            logger.warning("gemini_chat model=%s status=%s %.2fs", model, exc.code, time.perf_counter() - started)
             if exc.code == 429:
                 raise RuntimeError(
                     "Превышен лимит запросов или квота Gemini API (429 RESOURCE_EXHAUSTED).\n"
@@ -1871,8 +2216,15 @@ def request_gemini_chat(
                 ) from exc
             raise RuntimeError(mask_api_key(f"Ошибка Gemini API ({exc.code}): {err_body}", api_key)) from exc
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            logger.warning("gemini_chat model=%s network_error %.2fs (%s)", model, time.perf_counter() - started, type(exc).__name__)
             raise RuntimeError(mask_api_key(f"Ошибка сети при запросе к Gemini API: {exc}", api_key)) from exc
 
+    logger.info(
+        "gemini_chat model=%s %.2fs%s",
+        model,
+        time.perf_counter() - started,
+        _format_usage_log_suffix(body),
+    )
     candidates = body.get("candidates") or []
     if not candidates:
         raise RuntimeError("Gemini API не вернул ответ.")
@@ -2065,25 +2417,37 @@ def validate_local_epic_mcp_url(raw_url: str | None) -> tuple[str, str, int]:
     return parsed.geturl(), host, int(port)
 
 
-def probe_epic_mcp_status(epic_url: str | None = None, enabled: bool = True, timeout: float = 0.7) -> dict:
+def probe_epic_mcp_status(
+    epic_url: str | None = None,
+    enabled: bool = True,
+    timeout: float = 0.7,
+    *,
+    quiet_poll: bool = False,
+) -> dict:
+    started = time.perf_counter()
+    log_lvl = logging.DEBUG if quiet_poll else logging.INFO
     try:
         clean_url, host, port = validate_local_epic_mcp_url(epic_url)
     except Exception as exc:
-        return {
+        res = {
             "enabled": bool(enabled),
             "status": "invalid_url",
             "url": str(epic_url or "").strip(),
             "port": 8000,
             "error": str(exc),
         }
+        logger.log(log_lvl, "epic_probe status=%s %.3fs", res["status"], time.perf_counter() - started)
+        return res
     if not enabled:
-        return {
+        res = {
             "enabled": False,
             "status": "disabled",
             "url": clean_url,
             "host": host,
             "port": port,
         }
+        logger.log(log_lvl, "epic_probe status=%s %.3fs", res["status"], time.perf_counter() - started)
+        return res
     probe_timeout = max(0.15, min(float(timeout or 0.7), 1.5))
     loopback_timeout = min(probe_timeout, 0.35) if host in ("localhost", "127.0.0.1", "::1") else probe_timeout
     hosts_to_try = ("127.0.0.1", "::1") if host == "localhost" else (host,)
@@ -2091,22 +2455,26 @@ def probe_epic_mcp_status(epic_url: str | None = None, enabled: bool = True, tim
         try:
             with socket.create_connection((candidate_host, port), timeout=loopback_timeout):
                 pass
-            return {
+            res = {
                 "enabled": True,
                 "status": "available",
                 "url": clean_url,
                 "host": host,
                 "port": port,
             }
+            logger.log(log_lvl, "epic_probe status=%s %.3fs", res["status"], time.perf_counter() - started)
+            return res
         except OSError:
             continue
-    return {
+    res = {
         "enabled": True,
         "status": "offline",
         "url": clean_url,
         "host": host,
         "port": port,
     }
+    logger.log(log_lvl, "epic_probe status=%s %.3fs", res["status"], time.perf_counter() - started)
+    return res
 
 
 def format_dual_channel_status(
@@ -2830,6 +3198,7 @@ class EpicMcpClient:
             if self._preloaded_context is not None and (time.monotonic() - self._preloaded_ts) < ttl:
                 return self._preloaded_context
 
+            started = time.perf_counter()
             sections: list[str] = []
             ts_res = self.list_toolsets_summary()
             ts_lines: list[str] = []
@@ -2890,6 +3259,12 @@ class EpicMcpClient:
                 )
             self._preloaded_context = result_text
             self._preloaded_ts = time.monotonic()
+            logger.info(
+                "epic_preload %.2fs sections=%d chars=%d",
+                time.perf_counter() - started,
+                len(sections),
+                len(result_text),
+            )
             return result_text
 
 
@@ -3105,6 +3480,8 @@ def request_gemini_mcp_loop(
 ) -> dict:
     clean_base = (endpoint_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
     url = f"{clean_base}/models/{model}:generateContent"
+    if _ACTIVE_MASKING_FILTER is not None and api_key:
+        _ACTIVE_MASKING_FILTER.add_secret(api_key)
     cur_settings = load_settings(base_dir)
     if bridge_channel_enabled is None:
         bridge_channel_enabled = bool(cur_settings.get("mcp_channel_bridge", True))
@@ -3404,6 +3781,7 @@ def request_gemini_mcp_loop(
 
         body = None
         req_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        step_started = time.perf_counter()
         for attempt in range(2):
             try:
                 status, resp_headers, raw_bytes = _HTTP_KEEPALIVE_POOL.request(
@@ -3414,6 +3792,14 @@ def request_gemini_mcp_loop(
                     timeout=req_timeout,
                 )
             except (http.client.HTTPException, TimeoutError, OSError) as exc:
+                logger.warning(
+                    "gemini step=%d/%d model=%s network_error %.2fs (%s)",
+                    step,
+                    limit_steps,
+                    model,
+                    time.perf_counter() - step_started,
+                    type(exc).__name__,
+                )
                 raise RuntimeError(mask_api_key(f"Ошибка сети при запросе к Gemini API: {exc}", api_key)) from exc
 
             if status >= 400:
@@ -3435,16 +3821,39 @@ def request_gemini_mcp_loop(
                                 "sources": [{"title": p["title"], "url": p["url"]} for p in (url_pages or [])],
                             }
                         continue
+                    logger.warning(
+                        "gemini step=%d/%d model=%s status=429 %.2fs",
+                        step,
+                        limit_steps,
+                        model,
+                        time.perf_counter() - step_started,
+                    )
                     raise RuntimeError(
                         "Превышен лимит запросов или квота Gemini API (429 RESOURCE_EXHAUSTED).\n"
                         "Подождите 1–2 минуты или уменьшите уровень мышления.\n\n"
                         f"Ответ сервера:\n{mask_api_key(err_body[:600], api_key)}"
                     )
+                logger.warning(
+                    "gemini step=%d/%d model=%s status=%s %.2fs",
+                    step,
+                    limit_steps,
+                    model,
+                    status,
+                    time.perf_counter() - step_started,
+                )
                 raise RuntimeError(mask_api_key(f"Ошибка Gemini API ({status}): {err_body}", api_key))
 
             body = json.loads(raw_bytes.decode("utf-8"))
             break
 
+        logger.info(
+            "gemini step=%d/%d model=%s %.2fs%s",
+            step,
+            limit_steps,
+            model,
+            time.perf_counter() - step_started,
+            _format_usage_log_suffix(body),
+        )
         candidates = (body or {}).get("candidates") or []
         if not candidates:
             raise RuntimeError("Gemini API не вернул ответ в режиме MCP.")
@@ -3487,10 +3896,17 @@ def request_gemini_mcp_loop(
             fn_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
             display_fn = f"{fn_name}({fn_args.get('tool_name')})" if fn_name == "epic_mcp_call_tool" and fn_args.get("tool_name") else fn_name
             emit_step(step, f"[MCP {step}/{limit_steps}] Выполняю {display_fn}...")
+            tool_started = time.perf_counter()
             try:
                 tool_res, img_payload = run_single_tool(fn_name, fn_args)
             except Exception as exc:
                 tool_res, img_payload = {"ok": False, "error": str(exc)}, None
+            logger.info(
+                "tool %s %.2fs ok=%s",
+                display_fn,
+                time.perf_counter() - tool_started,
+                bool(tool_res.get("ok")),
+            )
 
             status_lbl = "OK" if tool_res.get("ok") else "ОШИБКА"
             short_err = f" — {tool_res.get('error')}" if not tool_res.get("ok") and tool_res.get("error") else ""
@@ -3660,8 +4076,11 @@ def request_chat_summary(
         "generationConfig": gen_cfg,
     }
     payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if _ACTIVE_MASKING_FILTER is not None and api_key:
+        _ACTIVE_MASKING_FILTER.add_secret(api_key)
     req_headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     has_proxy = any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"))
+    started = time.perf_counter()
     if not has_proxy:
         try:
             status_code, _hdrs, raw_resp = _HTTP_KEEPALIVE_POOL.request(
@@ -3672,9 +4091,11 @@ def request_chat_summary(
                 timeout=180.0,
             )
         except (http.client.HTTPException, TimeoutError, OSError) as exc:
+            logger.warning("gemini_summary model=%s network_error %.2fs (%s)", model, time.perf_counter() - started, type(exc).__name__)
             raise RuntimeError(mask_api_key(f"Ошибка сети при запросе к Gemini API: {exc}", api_key)) from exc
         resp_text = raw_resp.decode("utf-8", errors="replace")
         if status_code >= 400:
+            logger.warning("gemini_summary model=%s status=%s %.2fs", model, status_code, time.perf_counter() - started)
             raise RuntimeError(mask_api_key(f"Ошибка Gemini API ({status_code}): {resp_text}", api_key))
         body = json.loads(resp_text)
     else:
@@ -3689,10 +4110,18 @@ def request_chat_summary(
                 body = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
+            logger.warning("gemini_summary model=%s status=%s %.2fs", model, exc.code, time.perf_counter() - started)
             raise RuntimeError(mask_api_key(f"Ошибка Gemini API ({exc.code}): {err_body}", api_key)) from exc
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            logger.warning("gemini_summary model=%s network_error %.2fs (%s)", model, time.perf_counter() - started, type(exc).__name__)
             raise RuntimeError(mask_api_key(f"Ошибка сети при запросе к Gemini API: {exc}", api_key)) from exc
 
+    logger.info(
+        "gemini_summary model=%s %.2fs%s",
+        model,
+        time.perf_counter() - started,
+        _format_usage_log_suffix(body),
+    )
     candidates = body.get("candidates") or []
     if not candidates:
         raise RuntimeError("Gemini API не вернул ответ для выжимки.")
@@ -4113,12 +4542,16 @@ def invalidate_bridge_cache(root: Path | None = None) -> None:
             _BRIDGE_ENDPOINT_CACHE.pop(_bridge_cache_key(root), None)
 
 
-def probe_ue_bridge_status(root: Path, base_dir: Path) -> dict:
+def probe_ue_bridge_status(root: Path, base_dir: Path, *, quiet_poll: bool = False) -> dict:
+    started = time.perf_counter()
+    log_lvl = logging.DEBUG if quiet_poll else logging.INFO
     root_resolved = root.resolve()
     installed = (root_resolved / "Content" / "Python" / "ue_editor_bridge.py").is_file()
     state_data = read_bridge_state(root_resolved)
     token = load_ue_bridge_token(base_dir)
     if state_data and token:
+        if _ACTIVE_MASKING_FILTER is not None:
+            _ACTIVE_MASKING_FILTER.add_secret(token)
         port = state_data.get("port")
         state_proj = str(state_data.get("project_root") or "")
         same_proj = (
@@ -4131,7 +4564,7 @@ def probe_ue_bridge_status(root: Path, base_dir: Path) -> dict:
                 status_code, _hdrs, raw = _HTTP_KEEPALIVE_POOL.request(
                     "GET",
                     f"http://127.0.0.1:{port}/health",
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers=_bridge_headers(token),
                     timeout=0.5,
                 )
                 if status_code == 200:
@@ -4147,7 +4580,7 @@ def probe_ue_bridge_status(root: Path, base_dir: Path) -> dict:
                                 "token": token,
                                 "ts": time.monotonic(),
                             }
-                        return {
+                        res = {
                             "status": "bridge_ready",
                             "installed": installed,
                             "protocol": proto,
@@ -4158,12 +4591,18 @@ def probe_ue_bridge_status(root: Path, base_dir: Path) -> dict:
                             "busy": bool(health.get("busy")),
                             "ue_execute_python": bool(health.get("ue_execute_python")),
                         }
+                        logger.log(log_lvl, "bridge_probe status=%s %.3fs", res["status"], time.perf_counter() - started)
+                        return res
             except Exception:
                 pass
     invalidate_bridge_cache(root_resolved)
-    if editor_is_running():
-        return {"status": "editor_no_bridge", "installed": installed}
-    return {"status": "editor_closed", "installed": installed}
+    res = (
+        {"status": "editor_no_bridge", "installed": installed}
+        if editor_is_running()
+        else {"status": "editor_closed", "installed": installed}
+    )
+    logger.log(log_lvl, "bridge_probe status=%s %.3fs", res["status"], time.perf_counter() - started)
+    return res
 
 
 def list_bridge_tools(root: Path, base_dir: Path, timeout: float = 5.0, probe: dict | None = None) -> list[dict]:
@@ -4176,10 +4615,12 @@ def list_bridge_tools(root: Path, base_dir: Path, timeout: float = 5.0, probe: d
     token = load_ue_bridge_token(base_dir)
     if not token:
         return []
+    if _ACTIVE_MASKING_FILTER is not None:
+        _ACTIVE_MASKING_FILTER.add_secret(token)
     status_code, _hdrs, raw = _HTTP_KEEPALIVE_POOL.request(
         "GET",
         f"http://127.0.0.1:{port}/tools",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=_bridge_headers(token),
         timeout=timeout,
     )
     if status_code >= 400:
@@ -4231,16 +4672,15 @@ def call_bridge_tool(
     cur_probe = probe
     for attempt in range(2):
         port, token = _resolve_cached_bridge_endpoint(root, base_dir, probe=cur_probe)
+        if _ACTIVE_MASKING_FILTER is not None and token:
+            _ACTIVE_MASKING_FILTER.add_secret(token)
         endpoint_url = f"http://127.0.0.1:{port}/call-tool"
         try:
             status_code, _hdrs, raw = _HTTP_KEEPALIVE_POOL.request(
                 "POST",
                 endpoint_url,
                 body=payload,
-                headers={
-                    "Content-Type": "application/json; charset=utf-8",
-                    "Authorization": f"Bearer {token}",
-                },
+                headers=_bridge_headers(token, json_body=True),
                 timeout=timeout + 15.0,
             )
             if status_code in (401, 403, 404) and attempt == 0:
@@ -4300,14 +4740,13 @@ def execute_script_via_bridge(
 
     payload = json.dumps({"script_path": rel.as_posix(), "timeout": timeout}, ensure_ascii=False).encode("utf-8")
     endpoint_url = f"http://127.0.0.1:{port}/run-script"
+    if _ACTIVE_MASKING_FILTER is not None and token:
+        _ACTIVE_MASKING_FILTER.add_secret(token)
     status_code, _hdrs, raw = _HTTP_KEEPALIVE_POOL.request(
         "POST",
         endpoint_url,
         body=payload,
-        headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "Authorization": f"Bearer {token}",
-        },
+        headers=_bridge_headers(token, json_body=True),
         timeout=timeout + 10.0,
     )
     err_raw = raw.decode("utf-8", errors="replace")
@@ -4582,6 +5021,8 @@ def undo_last(root: Path) -> str:
 
 
 def launch_gui(base_dir: Path, on_ready=None) -> None:
+    setup_logging(base_dir)
+    logger.info("agent_start version=%s", APP_VERSION)
     _decode_embedded_b64(UE_BRIDGE_PY_B64, "UE_BRIDGE_PY_B64")
     _decode_embedded_b64(INIT_UNREAL_PY_B64, "INIT_UNREAL_PY_B64")
     import tkinter as tk
@@ -5061,6 +5502,7 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
                 root.after(0, finish_summary)
             except Exception as exc:
+                logger.warning("summary_worker error (%s)", type(exc).__name__, exc_info=True)
                 err_msg = mask_api_key(str(exc), key)
 
                 def fail_summary(err_msg=err_msg):
@@ -5070,7 +5512,9 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
                 root.after(0, fail_summary)
 
-        threading.Thread(target=summary_worker, daemon=True).start()
+        with request_context():
+            ctx = contextvars.copy_context()
+            threading.Thread(target=ctx.run, args=(summary_worker,), daemon=True).start()
 
     def new_chat():
         has_turns = any(m.get("role") in ("user", "model") for m in chat_history)
@@ -5669,6 +6113,7 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
                 root.after(0, finish_ok)
             except Exception as exc:
+                logger.warning("ask_ai worker error (%s)", type(exc).__name__, exc_info=True)
                 err_msg = mask_api_key(str(exc), key)
 
                 def finish_err(err_msg=err_msg):
@@ -5682,7 +6127,15 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
                 root.after(0, finish_err)
 
-        threading.Thread(target=worker, daemon=True).start()
+        with request_context():
+            logger.info(
+                "user_request mode=%s urls=%d attachments=%d",
+                cur_mode,
+                len(detected_urls),
+                len(sent_attachments),
+            )
+            ctx = contextvars.copy_context()
+            threading.Thread(target=ctx.run, args=(worker,), daemon=True).start()
 
     task_box.bind("<Control-Return>", lambda _e: (ask_ai(), "break")[1])
 
@@ -5717,11 +6170,11 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
         bridge_enabled = bool(cur.get("mcp_channel_bridge", True))
         epic_enabled = bool(cur.get("epic_mcp_enabled", True))
         epic_url = str(cur.get("epic_mcp_url") or EPIC_MCP_DEFAULT_URL)
-        epic_info = probe_epic_mcp_status(epic_url, enabled=epic_enabled, timeout=0.45)
+        epic_info = probe_epic_mcp_status(epic_url, enabled=epic_enabled, timeout=0.45, quiet_poll=True)
         notice = maybe_record_epic_security_notice(base_dir, epic_info)
         proj_root = active_project_root(cur)
         if bridge_enabled:
-            info = probe_ue_bridge_status(proj_root, base_dir)
+            info = probe_ue_bridge_status(proj_root, base_dir, quiet_poll=True)
         else:
             info = {
                 "enabled": False,
@@ -5960,6 +6413,7 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
                 root.after(0, finish_scripts)
             except Exception as exc:
+                logger.warning("script_worker error (%s)", type(exc).__name__, exc_info=True)
                 err_msg = str(exc)
 
                 def fail_scripts(err_msg=err_msg):
@@ -5973,7 +6427,9 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
                 root.after(0, fail_scripts)
 
-        threading.Thread(target=script_worker, daemon=True).start()
+        with request_context():
+            ctx = contextvars.copy_context()
+            threading.Thread(target=ctx.run, args=(script_worker,), daemon=True).start()
 
     def run_selected_script():
         save_cfg(quiet=True)
@@ -6021,6 +6477,7 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
                 root.after(0, ok_cb)
             except Exception as exc:
+                logger.warning("build_worker error (%s)", type(exc).__name__, exc_info=True)
                 err_msg = str(exc)
 
                 def err_cb(err_msg=err_msg):
@@ -6033,7 +6490,9 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
                 root.after(0, err_cb)
 
-        threading.Thread(target=build_worker, daemon=True).start()
+        with request_context():
+            ctx = contextvars.copy_context()
+            threading.Thread(target=ctx.run, args=(build_worker,), daemon=True).start()
 
     def apply_patch():
         data = pending_patch.get("data")

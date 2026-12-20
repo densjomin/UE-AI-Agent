@@ -1,10 +1,12 @@
 """Unit-тесты второго канала Epic Unreal MCP (Этапы 1–4) для ai_agent.py."""
 from __future__ import annotations
 
+import contextvars
 import http.server
 import importlib.util
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import socketserver
@@ -14,6 +16,8 @@ import threading
 import time
 import tracemalloc
 import unittest
+from unittest import mock
+import uuid
 import zipfile
 
 
@@ -2372,6 +2376,391 @@ class GeminiApiKeyHeaderAndMaskingTests(unittest.TestCase):
             agent._HTTP_KEEPALIVE_POOL.request("GET", f"ftp://example.com/test?key={secret}")
         self.assertNotIn(secret, str(url_ctx.exception))
         self.assertIn("?key=***", str(url_ctx.exception))
+
+
+class LoggingInfrastructureTests(unittest.TestCase):
+    """Тесты шага T8-A: инфраструктура логирования, маскирование, ContextVar и замеры времени."""
+
+    def tearDown(self):
+        for h in list(agent.logger.handlers):
+            agent.logger.removeHandler(h)
+            try:
+                h.close()
+            except OSError:
+                pass
+        agent._ACTIVE_LOG_PATH = None
+        agent._ACTIVE_MASKING_FILTER = None
+        agent.logger.setLevel(logging.NOTSET)
+
+    def test_log_path_rotation_and_env_level(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = root / "agent_base"
+            proj_dir = root / "MyUEProject"
+            base_dir.mkdir()
+            proj_dir.mkdir()
+
+            # 1. Без активного проекта — agent.log рядом с settings.json
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("UE_AI_AGENT_LOG_LEVEL", None)
+                no_proj_log = agent.setup_logging(base_dir)
+                self.assertEqual(no_proj_log, base_dir / "agent.log")
+                self.assertTrue(no_proj_log.is_file())
+                self.assertEqual(agent.logger.level, logging.INFO)
+
+                # 2. С активным проектом — <proj>/_AIAgent/Логи/agent.log
+                settings = {
+                    "active_project": "MyUEProject",
+                    "projects": {"MyUEProject": str(proj_dir)},
+                }
+                (base_dir / "settings.json").write_text(json.dumps(settings, ensure_ascii=False), encoding="utf-8")
+                proj_log = agent.setup_logging(base_dir)
+                self.assertEqual(proj_log, proj_dir / "_AIAgent" / "Логи" / "agent.log")
+                self.assertTrue(proj_log.is_file())
+
+                file_handlers = [h for h in agent.logger.handlers if isinstance(h, agent._SafeRotatingFileHandler)]
+                self.assertEqual(len(file_handlers), 1)
+                handler = file_handlers[0]
+                self.assertEqual(handler.maxBytes, 1024 * 1024)
+                self.assertEqual(handler.backupCount, 3)
+                self.assertEqual(handler.encoding, "utf-8")
+
+                # На уровне INFO debug-записи не пишутся
+                agent.logger.debug("hidden_debug_line")
+                agent.logger.info("visible_info_line")
+                handler.flush()
+                content = proj_log.read_text(encoding="utf-8")
+                self.assertNotIn("hidden_debug_line", content)
+                self.assertIn("visible_info_line", content)
+                self.assertIn("INFO [-] ue_ai_agent: visible_info_line", content)
+
+            # 3. UE_AI_AGENT_LOG_LEVEL=DEBUG включает DEBUG
+            with mock.patch.dict(os.environ, {"UE_AI_AGENT_LOG_LEVEL": "DEBUG"}):
+                debug_log = agent.setup_logging(base_dir)
+                agent.logger.debug("visible_debug_line")
+                for h in agent.logger.handlers:
+                    h.flush()
+                content_dbg = debug_log.read_text(encoding="utf-8")
+                self.assertIn("visible_debug_line", content_dbg)
+
+    def test_unwritable_dir_fallback_and_safe_rollover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Блокируем основной путь, подставив обычный файл вместо каталога логов
+            blocked_dir = root / "blocked_as_file"
+            blocked_dir.write_text("not a directory", encoding="utf-8")
+            temp_fallback_dir = root / "temp_fallback"
+            temp_fallback_dir.mkdir()
+
+            with mock.patch("tempfile.gettempdir", return_value=str(temp_fallback_dir)):
+                chosen = agent.setup_logging(log_dir=blocked_dir)
+                self.assertEqual(chosen, temp_fallback_dir / "ue_ai_agent" / "agent.log")
+                self.assertTrue(chosen.is_file())
+                agent.logger.info("fallback_ok")
+                for h in agent.logger.handlers:
+                    h.flush()
+                self.assertIn("fallback_ok", chosen.read_text(encoding="utf-8"))
+
+            # Когда даже %TEMP% недоступен — подключается NullHandler без исключения
+            blocked_temp = root / "blocked_temp_file"
+            blocked_temp.write_text("not a dir", encoding="utf-8")
+            with mock.patch("tempfile.gettempdir", return_value=str(blocked_temp)):
+                chosen_none = agent.setup_logging(log_dir=blocked_dir)
+                self.assertIsNone(chosen_none)
+                self.assertTrue(any(isinstance(h, logging.NullHandler) for h in agent.logger.handlers))
+                agent.logger.error("must_not_raise_with_null_handler")
+
+            # Ошибка PermissionError при ротации (Windows lock) не роняет процесс и продолжает запись
+            rollover_log = root / "rollover.log"
+            handler = agent._SafeRotatingFileHandler(
+                str(rollover_log),
+                maxBytes=40,
+                backupCount=3,
+                encoding="utf-8",
+            )
+            try:
+                with mock.patch.object(
+                    logging.handlers.RotatingFileHandler,
+                    "doRollover",
+                    side_effect=PermissionError("locked by another process"),
+                ):
+                    handler.emit(
+                        logging.LogRecord(
+                            "ue_ai_agent",
+                            logging.INFO,
+                            __file__,
+                            1,
+                            "first line exceeding forty bytes for rollover trigger",
+                            (),
+                            None,
+                        )
+                    )
+                    handler.emit(
+                        logging.LogRecord(
+                            "ue_ai_agent",
+                            logging.INFO,
+                            __file__,
+                            2,
+                            "second line written after locked rollover",
+                            (),
+                            None,
+                        )
+                    )
+                    handler.flush()
+                text = rollover_log.read_text(encoding="utf-8")
+                self.assertIn("second line written after locked rollover", text)
+            finally:
+                handler.close()
+
+    def test_masking_message_args_path_and_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "Users" / "SecretUser"
+            fake_home.mkdir(parents=True)
+            log_dir = root / "logs"
+            api_secret = "AIzaSySecretKey1234567890"
+            bridge_secret = "bridge-super-secret-token-42"
+
+            log_path = agent.setup_logging(
+                log_dir=log_dir,
+                bridge_token=bridge_secret,
+                home_dir=fake_home,
+            )
+            self.assertIsNotNone(log_path)
+
+            home_file = fake_home / "Documents" / "UnrealProject" / "Config.ini"
+            # 1. В сообщении
+            agent.logger.warning(
+                f"Direct msg key={api_secret} Bearer {bridge_secret} path={home_file}"
+            )
+            # 2. В аргументах (str, Path, dict)
+            agent.logger.warning(
+                "Args secret=%s path=%s meta=%s",
+                api_secret,
+                home_file,
+                {"token": bridge_secret, "home": str(fake_home)},
+            )
+            # 3. В трейсбеке
+            try:
+                raise RuntimeError(
+                    f"Boom at {home_file} with key={api_secret} and {bridge_secret}"
+                )
+            except RuntimeError:
+                agent.logger.exception("Failure happened")
+
+            for h in agent.logger.handlers:
+                h.flush()
+            text = log_path.read_text(encoding="utf-8")
+
+            self.assertNotIn(api_secret, text)
+            self.assertNotIn(bridge_secret, text)
+            self.assertNotIn(str(fake_home), text)
+            self.assertNotIn("SecretUser", text)
+            self.assertIn("AIza***", text)
+            self.assertIn("***", text)
+            self.assertIn("~/Documents/UnrealProject/Config.ini", text)
+            self.assertIn("RuntimeError", text)
+
+    def test_request_id_contextvar_and_copy_context_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            log_path = agent.setup_logging(log_dir=log_dir)
+            self.assertEqual(agent.get_request_id(), "-")
+
+            agent.logger.info("outside_request")
+            errors: list[BaseException] = []
+
+            with agent.request_context("req42abc") as active_id:
+                self.assertEqual(active_id, "req42abc")
+                self.assertEqual(agent.get_request_id(), "req42abc")
+                ctx = contextvars.copy_context()
+
+                def worker():
+                    try:
+                        agent.logger.info("inside_worker_thread")
+                    except BaseException as exc:  # pragma: no cover
+                        errors.append(exc)
+
+                t = threading.Thread(target=ctx.run, args=(worker,))
+                t.start()
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+
+            self.assertEqual(errors, [])
+            self.assertEqual(agent.get_request_id(), "-")
+            for h in agent.logger.handlers:
+                h.flush()
+
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any("INFO [-] ue_ai_agent: outside_request" in line for line in lines))
+            self.assertTrue(any("INFO [req42abc] ue_ai_agent: inside_worker_thread" in line for line in lines))
+
+    def test_timing_logs_privacy_x_request_id_and_log_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_dir = root / "logs"
+            base_dir = root / "base"
+            proj_dir = root / "Proj"
+            base_dir.mkdir()
+            proj_dir.mkdir()
+            (proj_dir / "Proj.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+
+            log_path = agent.setup_logging(log_dir=log_dir)
+            secret = "AIzaSyGeminiTimingTest987654"
+            bridge_token = "bridge-tok-for-request-id-test"
+            seen_bridge_headers: list[dict] = []
+
+            class TimingMockHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, _fmt, *_args):
+                    return
+
+                def do_GET(self):
+                    if self.path == "/health":
+                        body = json.dumps(
+                            {"ok": True, "protocol": 2, "revision": 5, "tools_count": 1}
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length:
+                        self.rfile.read(length)
+                    if self.path == "/call-tool":
+                        seen_bridge_headers.append(
+                            {k.lower(): v for k, v in self.headers.items()}
+                        )
+                        body = json.dumps({"ok": True, "duration_ms": 12, "data": {"pong": True}}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+
+                    if ":streamGenerateContent" in self.path:
+                        reply_obj = {
+                            "reply": "SECRET_MODEL_REPLY_TEXT",
+                            "planSteps": [],
+                            "buildRecommended": False,
+                            "changes": [],
+                        }
+                        ev = {
+                            "candidates": [{"content": {"parts": [{"text": json.dumps(reply_obj)}]}}],
+                            "usageMetadata": {
+                                "promptTokenCount": 123,
+                                "candidatesTokenCount": 45,
+                                "thoughtsTokenCount": 67,
+                            },
+                        }
+                        sse = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Content-Length", str(len(sse)))
+                        self.end_headers()
+                        self.wfile.write(sse)
+                        return
+
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv = _ThreadedHttpServer(("127.0.0.1", 0), TimingMockHandler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            port = srv.server_address[1]
+            base_url = f"http://127.0.0.1:{port}/v1beta"
+            bridge_url = f"http://127.0.0.1:{port}/call-tool"
+            old_proxies = {k: os.environ.pop(k) for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy") if k in os.environ}
+
+            # Подготавливаем конфиг моста
+            (base_dir / ".env").write_text(f"UE_BRIDGE_TOKEN={bridge_token}\n", encoding="utf-8")
+            meta_dir = proj_dir / "_AIAgent"
+            meta_dir.mkdir(parents=True)
+            (meta_dir / "bridge_state.json").write_text(
+                json.dumps({"port": port, "project_root": str(proj_dir.resolve())}),
+                encoding="utf-8",
+            )
+            agent.invalidate_bridge_cache(proj_dir)
+
+            try:
+                # 1. Вызов Gemini с request_context: проверка usageMetadata и приватности
+                with agent.request_context("gemreq1"):
+                    res = agent.request_gemini_chat(
+                        secret,
+                        "gemini-4-hydrogen",
+                        "TestProj",
+                        "plan",
+                        [],
+                        "TOP_SECRET_USER_PROMPT",
+                        False,
+                        [],
+                        endpoint_base=base_url,
+                    )
+                    self.assertEqual(res["reply"], "SECRET_MODEL_REPLY_TEXT")
+
+                    # 2. Вызов моста внутри request_context передаёт X-Request-Id
+                    tool_res = agent.call_bridge_tool(proj_dir, base_dir, "ue_ping", {"a": 1})
+                    self.assertTrue(tool_res["ok"])
+                    self.assertEqual(seen_bridge_headers[-1].get("x-request-id"), "gemreq1")
+
+                # 3. Вызов моста без request_context работает и не передаёт X-Request-Id
+                tool_res_no_id = agent.call_bridge_tool(proj_dir, base_dir, "ue_ping", {"a": 2})
+                self.assertTrue(tool_res_no_id["ok"])
+                self.assertNotIn("x-request-id", seen_bridge_headers[-1])
+
+                # 4. Предзагрузка Epic MCP логирует время
+                mcp_state = _MockEpicMcpState(meta_mode=True, sse_mode=False)
+                mcp_srv, mcp_url = _start_mock_epic_mcp_server(mcp_state)
+                try:
+                    client = agent.EpicMcpClient(mcp_url, timeout=5.0)
+                    ctx_text = client.get_preloaded_context()
+                    self.assertIn("BlueprintTools", ctx_text)
+                finally:
+                    agent._HTTP_KEEPALIVE_POOL.invalidate(mcp_url)
+                    mcp_srv.shutdown()
+                    mcp_srv.server_close()
+
+                # 4b. Проверка статуса моста (не quiet_poll) логирует bridge_probe
+                probe_res = agent.probe_ue_bridge_status(proj_dir, base_dir, quiet_poll=False)
+                self.assertEqual(probe_res["status"], "bridge_ready")
+
+                # 5. log_once пишет только на первом и N-м повторе
+                once_key = f"once_key_{uuid.uuid4().hex}"
+                try:
+                    self.assertTrue(agent.log_once(once_key, "poll warning %s", "alpha", repeat_every=5))
+                    self.assertFalse(agent.log_once(once_key, "poll warning %s", "alpha", repeat_every=5))
+                    self.assertFalse(agent.log_once(once_key, "poll warning %s", "alpha", repeat_every=5))
+                finally:
+                    with agent._LOG_ONCE_LOCK:
+                        agent._LOG_ONCE_COUNTS.pop(once_key, None)
+
+                for h in agent.logger.handlers:
+                    h.flush()
+                log_text = log_path.read_text(encoding="utf-8")
+
+                self.assertIn("[gemreq1]", log_text)
+                self.assertIn("gemini_chat", log_text)
+                self.assertIn("model=gemini-4-hydrogen", log_text)
+                self.assertIn("prompt=123 out=45 thoughts=67", log_text)
+                self.assertIn("epic_preload", log_text)
+                self.assertIn("bridge_probe", log_text)
+                self.assertIn("poll warning alpha", log_text)
+                self.assertNotIn("TOP_SECRET_USER_PROMPT", log_text)
+                self.assertNotIn("SECRET_MODEL_REPLY_TEXT", log_text)
+                self.assertNotIn(secret, log_text)
+                self.assertNotIn(bridge_token, log_text)
+            finally:
+                os.environ.update(old_proxies)
+                agent.invalidate_bridge_cache(proj_dir)
+                agent._HTTP_KEEPALIVE_POOL.invalidate(base_url)
+                agent._HTTP_KEEPALIVE_POOL.invalidate(bridge_url)
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
