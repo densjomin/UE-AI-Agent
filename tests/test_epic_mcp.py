@@ -3830,15 +3830,40 @@ class ExceptionHandlingAuditTests(unittest.TestCase):
                 self.assertFalse(bridge._TICK_STATE["in_step"])
                 self.assertTrue(any("[UE AI Agent]" in m and "on_slate_post_tick" in m for m in err_logs))
 
-            # 6. Вне Unreal (нет модуля unreal) _log печатает в stderr и маскирует Bearer
+            # 6. Вне Unreal (нет модуля unreal) _log печатает в stderr и маскирует Bearer и голый токен из env
             sys.modules.pop("unreal", None)
             stderr_buf = io.StringIO()
             with mock.patch.object(sys, "stderr", stderr_buf):
-                bridge._log("warning", f"test fallback Bearer {bridge_token}")
+                bridge._log("warning", f"test fallback Bearer {bridge_token} raw={bridge_token}")
             stderr_out = stderr_buf.getvalue()
             self.assertIn("[UE AI Agent]", stderr_out)
             self.assertIn("Bearer ***", stderr_out)
+            self.assertIn("raw=***", stderr_out)
             self.assertNotIn(bridge_token, stderr_out)
+
+            # 6б. _log маскирует токен, загруженный из .env (_KNOWN_BRIDGE_TOKEN), даже без UE_BRIDGE_TOKEN в окружении
+            sys.modules["unreal"] = fake_unreal
+            os.environ.pop("UE_BRIDGE_TOKEN", None)
+            bridge._KNOWN_BRIDGE_TOKEN = ""
+            env_file_token = "T8C_ENV_FILE_SECRET_TOKEN_112233"
+            with tempfile.TemporaryDirectory() as tmp_env:
+                env_proj = Path(tmp_env) / "Proj"
+                env_proj.mkdir()
+                meta_dir = env_proj / bridge.META_DIR
+                meta_dir.mkdir(parents=True)
+                env_path = Path(tmp_env) / ".env"
+                env_path.write_text(f"UE_BRIDGE_TOKEN={env_file_token}\n", encoding="utf-8")
+                (meta_dir / bridge.BRIDGE_CONFIG_FILE).write_text(
+                    json.dumps({"agent_env": str(env_path)}),
+                    encoding="utf-8",
+                )
+                loaded_tok = bridge.load_bridge_token(env_proj)
+                self.assertEqual(loaded_tok, env_file_token)
+                warn_before_secret = len(warn_logs)
+                bridge._log("warning", f"raw env leak check token={env_file_token}")
+                self.assertTrue(
+                    any("token=***" in m and env_file_token not in m for m in warn_logs[warn_before_secret:])
+                )
 
             # 7. init_unreal.py при ошибке start_bridge вызывает unreal.log_warning и не падает
             sys.modules["unreal"] = fake_unreal
@@ -3876,6 +3901,47 @@ class ExceptionHandlingAuditTests(unittest.TestCase):
                 os.environ["UE_BRIDGE_TOKEN"] = orig_env_token
             else:
                 os.environ.pop("UE_BRIDGE_TOKEN", None)
+
+    def test_bridge_revision_hash_guard(self):
+        import hashlib
+        import re
+
+        baseline_revision = 7
+        baseline_sha256 = "b652e20ba3b82f6fe9c7e1038f106679de0faa98da60e16838b66110ae0551df"
+
+        def check_bridge_bytes(raw_bytes: bytes) -> None:
+            normalized = raw_bytes.replace(b"\r\n", b"\n")
+            digest = hashlib.sha256(normalized).hexdigest()
+            m_rev = re.search(rb"^BRIDGE_REVISION\s*=\s*(\d+)", normalized, re.M)
+            self.assertIsNotNone(m_rev, "В ue_editor_bridge.py не найдена константа BRIDGE_REVISION")
+            rev = int(m_rev.group(1))
+            if digest != baseline_sha256:
+                self.assertGreater(
+                    rev,
+                    baseline_revision,
+                    f"ue_editor_bridge.py изменён без повышения BRIDGE_REVISION (текущая {rev} <= {baseline_revision})",
+                )
+
+        repo_root = Path(__file__).resolve().parent.parent
+        bridge_bytes = (repo_root / "src" / "python" / "ue_editor_bridge.py").read_bytes()
+
+        # 1. Текущий файл совпадает с зафиксированной ревизией и хэшем
+        check_bridge_bytes(bridge_bytes)
+
+        # 2. Изменение файла без повышения ревизии обязано падать
+        changed_same_rev = bridge_bytes + b"\n# unbumped edit\n"
+        with self.assertRaises(AssertionError):
+            check_bridge_bytes(changed_same_rev)
+
+        # 3. Изменение файла с повышением ревизии принимается
+        changed_bumped = re.sub(
+            rb"^BRIDGE_REVISION\s*=\s*\d+",
+            f"BRIDGE_REVISION = {baseline_revision + 1}".encode("ascii"),
+            changed_same_rev,
+            count=1,
+            flags=re.M,
+        )
+        check_bridge_bytes(changed_bumped)
 
 
 if __name__ == "__main__":

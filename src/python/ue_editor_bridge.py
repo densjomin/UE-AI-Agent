@@ -26,7 +26,7 @@ import unicodedata
 from uuid import uuid4
 
 BRIDGE_PROTOCOL_VERSION = 2
-BRIDGE_REVISION = 6
+BRIDGE_REVISION = 7
 META_DIR = "_AIAgent"
 BRIDGE_STATE_FILE = "bridge_state.json"
 BRIDGE_CONFIG_FILE = "bridge_config.json"
@@ -45,6 +45,7 @@ _LOG_ONCE_LOCK = threading.Lock()
 _LOG_ONCE_COUNTS: dict[str, int] = {}
 _BEARER_MASK_RE = re.compile(r"(Bearer\s+)\S+", re.I)
 _GEMINI_KEY_MASK_RE = re.compile(r"AIza[0-9A-Za-z_-]{8,}")
+_KNOWN_BRIDGE_TOKEN: str = ""
 
 
 def _mask_bridge_secrets(text: str, extra_secret: str = "") -> str:
@@ -56,7 +57,11 @@ def _mask_bridge_secrets(text: str, extra_secret: str = "") -> str:
 
 
 def _log(level: str, msg: str) -> None:
-    clean = _mask_bridge_secrets(str(msg or ""))
+    env_secret = os.environ.get("UE_BRIDGE_TOKEN", "").strip()
+    known_secret = _KNOWN_BRIDGE_TOKEN
+    clean = _mask_bridge_secrets(str(msg or ""), extra_secret=env_secret or known_secret)
+    if known_secret and env_secret and known_secret != env_secret:
+        clean = _mask_bridge_secrets(clean, extra_secret=known_secret)
     line = clean if clean.startswith("[UE AI Agent]") else f"[UE AI Agent] {clean}"
     lvl = (level or "info").lower()
     logged = False
@@ -231,14 +236,17 @@ def _read_token_from_env_file(env_path: Path) -> str:
 
 
 def load_bridge_token(project_root: Path) -> str:
+    global _KNOWN_BRIDGE_TOKEN
     env_val = os.environ.get("UE_BRIDGE_TOKEN", "").strip()
     if env_val:
+        _KNOWN_BRIDGE_TOKEN = env_val
         return env_val
     cfg = _read_bridge_config(project_root)
     agent_env = str(cfg.get("agent_env") or "").strip()
     if agent_env:
         tok = _read_token_from_env_file(Path(agent_env).expanduser())
         if tok:
+            _KNOWN_BRIDGE_TOKEN = tok
             return tok
     return ""
 

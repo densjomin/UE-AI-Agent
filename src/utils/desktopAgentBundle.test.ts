@@ -125,7 +125,7 @@ test('buildStandaloneDesktopAgentBundle builds UE_AI_Agent_Windows.zip with all 
 test('UE 5.8 Python bridge v2 scripts enforce 127.0.0.1, editor tick queue, SubobjectDataSubsystem, and 14 named tools', () => {
   const bridgePy = buildUeEditorBridgePy();
   assert.ok(bridgePy.includes('BRIDGE_PROTOCOL_VERSION = 2'));
-  assert.ok(bridgePy.includes('BRIDGE_REVISION = 6'));
+  assert.ok(bridgePy.includes('BRIDGE_REVISION = 7'));
   assert.ok(bridgePy.includes('TICK_BATCH_BUDGET_SEC = 0.045'));
   assert.ok(bridgePy.includes('TICK_BATCH_MAX_TASKS = 8'));
   assert.ok(bridgePy.includes('timeout_sec: float = 30.0'));
