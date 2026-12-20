@@ -79,7 +79,24 @@ SENSITIVE_RE = re.compile(
     re.I,
 )
 PRIVATE_KEY_TEXT_RE = re.compile(r"BEGIN [A-Z ]*PRIVATE KEY", re.I)
+GEMINI_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{8,}")
+URL_KEY_PARAM_RE = re.compile(r"([?&](?:key|api_key)=)[^&\s\x22\x27]+", re.I)
+HEADER_KEY_RE = re.compile(r"(x-goog-api-key\s*[:=]\s*[\x22\x27]?)[^\s\x22\x27,;]+", re.I)
 MAX_CONTEXT_FILE = 512 * 1024
+
+
+def mask_api_key(text: str, api_key: str = "") -> str:
+    out = str(text or "")
+    if not out:
+        return out
+    out = GEMINI_KEY_RE.sub("AIza***", out)
+    out = URL_KEY_PARAM_RE.sub(r"\1***", out)
+    out = HEADER_KEY_RE.sub(r"\1***", out)
+    clean_key = (api_key or "").strip()
+    if len(clean_key) >= 8 and clean_key in out:
+        replacement = "AIza***" if clean_key.startswith("AIza") else "***"
+        out = out.replace(clean_key, replacement)
+    return out
 
 SNAPSHOT_AGENTS_FALLBACK = """# Память и старт в новом чате (UE 5.8)
 
@@ -1466,7 +1483,7 @@ def _read_gemini_sse_response(resp: http.client.HTTPResponse, on_progress=None) 
     if last_error is not None and not text_chunks:
         code = last_error.get("code", 500)
         msg = last_error.get("message") or json.dumps(last_error, ensure_ascii=False)
-        raise RuntimeError(f"Ошибка Gemini API ({code}): {msg}")
+        raise RuntimeError(f"Ошибка Gemini API ({code}): {mask_api_key(msg)}")
 
     _emit("done", force=True)
     synthesized = {"candidates": [{"content": {"parts": [{"text": "".join(text_chunks)}]}}]}
@@ -1586,10 +1603,10 @@ class _HttpKeepAlivePool:
         parsed = urllib.parse.urlsplit((url or "").strip())
         scheme = (parsed.scheme or "http").lower()
         if scheme not in ("http", "https"):
-            raise ValueError(f"Неподдерживаемая схема URL: {url}")
+            raise ValueError(f"Неподдерживаемая схема URL: {mask_api_key(url)}")
         host = parsed.hostname or ""
         if not host:
-            raise ValueError(f"Отсутствует хост в URL: {url}")
+            raise ValueError(f"Отсутствует хост в URL: {mask_api_key(url)}")
         port = parsed.port or (443 if scheme == "https" else 80)
         path = parsed.path or "/"
         if parsed.query:
@@ -1680,9 +1697,11 @@ def request_gemini_chat(
     url_pages: list[dict] | None = None,
     url_errors: list[dict] | None = None,
     on_progress=None,
+    endpoint_base: str = "https://generativelanguage.googleapis.com/v1beta",
 ) -> dict:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    stream_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={api_key}"
+    clean_base = (endpoint_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    url = f"{clean_base}/models/{model}:generateContent"
+    stream_url = f"{clean_base}/models/{model}:streamGenerateContent?alt=sse"
     if mode == "plan":
         mode_rules = (
             "СЕЙЧАС АКТИВЕН РЕЖИМ PLAN (обсуждение, анализ, рассуждения и планирование БЕЗ написания кода). "
@@ -1805,32 +1824,38 @@ def request_gemini_chat(
 
     payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     req_timeout = 240 if (thinking_enabled and (thinking_effort or "").upper() in ("HIGH", "XHIGH")) else 180
+    req_headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     has_proxy = any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"))
     if not has_proxy:
-        status_code, _hdrs, raw_resp = _HTTP_KEEPALIVE_POOL.request(
-            "POST",
-            stream_url,
-            body=payload_bytes,
-            headers={"Content-Type": "application/json"},
-            timeout=req_timeout,
-            stream_gemini_sse=True,
-            on_stream_progress=on_progress,
-        )
+        try:
+            status_code, _hdrs, raw_resp = _HTTP_KEEPALIVE_POOL.request(
+                "POST",
+                stream_url,
+                body=payload_bytes,
+                headers=req_headers,
+                timeout=req_timeout,
+                stream_gemini_sse=True,
+                on_stream_progress=on_progress,
+            )
+        except RuntimeError as exc:
+            raise RuntimeError(mask_api_key(str(exc), api_key)) from exc
+        except (http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise RuntimeError(mask_api_key(f"Ошибка сети при запросе к Gemini API: {exc}", api_key)) from exc
         resp_text = raw_resp.decode("utf-8", errors="replace")
         if status_code == 429:
             raise RuntimeError(
                 "Превышен лимит запросов или квота Gemini API (429 RESOURCE_EXHAUSTED).\n"
                 "Подождите 1–2 минуты или проверьте лимиты ключа на https://ai.dev/rate-limit\n\n"
-                f"Ответ сервера:\n{resp_text[:600]}"
+                f"Ответ сервера:\n{mask_api_key(resp_text[:600], api_key)}"
             )
         if status_code >= 400:
-            raise RuntimeError(f"Ошибка Gemini API ({status_code}): {resp_text}")
+            raise RuntimeError(mask_api_key(f"Ошибка Gemini API ({status_code}): {resp_text}", api_key))
         body = json.loads(resp_text)
     else:
         req = urllib.request.Request(
             url,
             data=payload_bytes,
-            headers={"Content-Type": "application/json"},
+            headers=req_headers,
             method="POST",
         )
         try:
@@ -1842,9 +1867,11 @@ def request_gemini_chat(
                 raise RuntimeError(
                     "Превышен лимит запросов или квота Gemini API (429 RESOURCE_EXHAUSTED).\n"
                     "Подождите 1–2 минуты или проверьте лимиты ключа на https://ai.dev/rate-limit\n\n"
-                    f"Ответ сервера:\n{err_body[:600]}"
+                    f"Ответ сервера:\n{mask_api_key(err_body[:600], api_key)}"
                 ) from exc
-            raise RuntimeError(f"Ошибка Gemini API ({exc.code}): {err_body}") from exc
+            raise RuntimeError(mask_api_key(f"Ошибка Gemini API ({exc.code}): {err_body}", api_key)) from exc
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise RuntimeError(mask_api_key(f"Ошибка сети при запросе к Gemini API: {exc}", api_key)) from exc
 
     candidates = body.get("candidates") or []
     if not candidates:
@@ -3077,7 +3104,7 @@ def request_gemini_mcp_loop(
     bridge_channel_enabled: bool | None = None,
 ) -> dict:
     clean_base = (endpoint_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-    url = f"{clean_base}/models/{model}:generateContent?key={api_key}"
+    url = f"{clean_base}/models/{model}:generateContent"
     cur_settings = load_settings(base_dir)
     if bridge_channel_enabled is None:
         bridge_channel_enabled = bool(cur_settings.get("mcp_channel_bridge", True))
@@ -3383,11 +3410,11 @@ def request_gemini_mcp_loop(
                     "POST",
                     url,
                     body=req_bytes,
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                     timeout=req_timeout,
                 )
             except (http.client.HTTPException, TimeoutError, OSError) as exc:
-                raise RuntimeError(f"Ошибка сети при запросе к Gemini API: {exc}") from exc
+                raise RuntimeError(mask_api_key(f"Ошибка сети при запросе к Gemini API: {exc}", api_key)) from exc
 
             if status >= 400:
                 err_body = raw_bytes.decode("utf-8", errors="replace")
@@ -3411,9 +3438,9 @@ def request_gemini_mcp_loop(
                     raise RuntimeError(
                         "Превышен лимит запросов или квота Gemini API (429 RESOURCE_EXHAUSTED).\n"
                         "Подождите 1–2 минуты или уменьшите уровень мышления.\n\n"
-                        f"Ответ сервера:\n{err_body[:600]}"
+                        f"Ответ сервера:\n{mask_api_key(err_body[:600], api_key)}"
                     )
-                raise RuntimeError(f"Ошибка Gemini API ({status}): {err_body}")
+                raise RuntimeError(mask_api_key(f"Ошибка Gemini API ({status}): {err_body}", api_key))
 
             body = json.loads(raw_bytes.decode("utf-8"))
             break
@@ -3577,8 +3604,10 @@ def request_chat_summary(
     project_name: str,
     history: list[dict],
     existing_summary: str,
+    endpoint_base: str = "https://generativelanguage.googleapis.com/v1beta",
 ) -> str:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    clean_base = (endpoint_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    url = f"{clean_base}/models/{model}:generateContent"
     system_text = (
         "Ты составляешь компактную, практичную Markdown-выжимку (память проекта) для передачи в следующий новый чат.\n"
         "Объедини прошлую выжимку (если она есть) с итогами нового диалога так, чтобы ничего важного не потерялось, но без лишней воды.\n"
@@ -3631,24 +3660,28 @@ def request_chat_summary(
         "generationConfig": gen_cfg,
     }
     payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    req_headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     has_proxy = any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"))
     if not has_proxy:
-        status_code, _hdrs, raw_resp = _HTTP_KEEPALIVE_POOL.request(
-            "POST",
-            url,
-            body=payload_bytes,
-            headers={"Content-Type": "application/json"},
-            timeout=180.0,
-        )
+        try:
+            status_code, _hdrs, raw_resp = _HTTP_KEEPALIVE_POOL.request(
+                "POST",
+                url,
+                body=payload_bytes,
+                headers=req_headers,
+                timeout=180.0,
+            )
+        except (http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise RuntimeError(mask_api_key(f"Ошибка сети при запросе к Gemini API: {exc}", api_key)) from exc
         resp_text = raw_resp.decode("utf-8", errors="replace")
         if status_code >= 400:
-            raise RuntimeError(f"Ошибка Gemini API ({status_code}): {resp_text}")
+            raise RuntimeError(mask_api_key(f"Ошибка Gemini API ({status_code}): {resp_text}", api_key))
         body = json.loads(resp_text)
     else:
         req = urllib.request.Request(
             url,
             data=payload_bytes,
-            headers={"Content-Type": "application/json"},
+            headers=req_headers,
             method="POST",
         )
         try:
@@ -3656,7 +3689,9 @@ def request_chat_summary(
                 body = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Ошибка Gemini API ({exc.code}): {err_body}") from exc
+            raise RuntimeError(mask_api_key(f"Ошибка Gemini API ({exc.code}): {err_body}", api_key)) from exc
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise RuntimeError(mask_api_key(f"Ошибка сети при запросе к Gemini API: {exc}", api_key)) from exc
 
     candidates = body.get("candidates") or []
     if not candidates:
@@ -4990,7 +5025,7 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
             cur = load_settings(base_dir)
             proj_root = active_project_root(cur)
         except Exception as exc:
-            messagebox.showerror("UE AI Agent", str(exc), parent=root)
+            messagebox.showerror("UE AI Agent", mask_api_key(str(exc)), parent=root)
             return
 
         history_snapshot = [m for m in chat_history if m.get("role") in ("user", "model")]
@@ -5026,7 +5061,7 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
                 root.after(0, finish_summary)
             except Exception as exc:
-                err_msg = str(exc)
+                err_msg = mask_api_key(str(exc), key)
 
                 def fail_summary(err_msg=err_msg):
                     set_busy(False)
@@ -5455,7 +5490,7 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
             cur = load_settings(base_dir)
             proj_root = active_project_root(cur)
         except Exception as exc:
-            messagebox.showerror("UE AI Agent", str(exc), parent=root)
+            messagebox.showerror("UE AI Agent", mask_api_key(str(exc)), parent=root)
             return
 
         cur_mode = mode_var.get()
@@ -5634,7 +5669,7 @@ def launch_gui(base_dir: Path, on_ready=None) -> None:
 
                 root.after(0, finish_ok)
             except Exception as exc:
-                err_msg = str(exc)
+                err_msg = mask_api_key(str(exc), key)
 
                 def finish_err(err_msg=err_msg):
                     active_cancel["ev"] = None

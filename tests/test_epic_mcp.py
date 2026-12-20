@@ -281,6 +281,8 @@ class _MockGeminiServer:
     def __init__(self, turns: list[list[dict]]):
         self.turns = list(turns)
         self.captured_requests: list[dict] = []
+        self.captured_paths: list[str] = []
+        self.captured_headers: list[dict[str, str]] = []
 
     def start(self):
         parent = self
@@ -293,6 +295,8 @@ class _MockGeminiServer:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 parent.captured_requests.append(body)
+                parent.captured_paths.append(self.path)
+                parent.captured_headers.append({str(k).lower(): str(v) for k, v in self.headers.items()})
                 parts = parent.turns.pop(0) if parent.turns else [{"text": "Done"}]
                 resp = json.dumps({"candidates": [{"content": {"parts": parts}}]}).encode("utf-8")
                 self.send_response(200)
@@ -643,7 +647,11 @@ class EpicMcpChannelTests(unittest.TestCase):
                     self.assertEqual(len(confirmations), 2)
                     self.assertTrue(any("BlueprintTools.add_node" in c for c in confirmations))
                     self.assertTrue(any("ProgrammaticToolset.run" in c for c in confirmations))
-                    # Verify Gemini received epic_mcp_* declarations
+                    # Verify Gemini received epic_mcp_* declarations, x-goog-api-key header, and no key in URL
+                    self.assertTrue(gem_srv.captured_paths)
+                    for req_path, req_hdrs in zip(gem_srv.captured_paths, gem_srv.captured_headers):
+                        self.assertNotIn("key=", req_path)
+                        self.assertEqual(req_hdrs.get("x-goog-api-key"), "fake-key")
                     decl_names = [d["name"] for d in gem_srv.captured_requests[0]["tools"][0]["functionDeclarations"]]
                     self.assertIn("epic_mcp_list_toolsets", decl_names)
                     self.assertIn("epic_mcp_describe_toolset", decl_names)
@@ -2202,6 +2210,168 @@ class OfficeDocumentSecurityTests(unittest.TestCase):
             }
         )
         self.assertEqual(agent.extract_xlsx_text(xlsx_bytes), "### Лист: Main\nActor | 42")
+
+
+class GeminiApiKeyHeaderAndMaskingTests(unittest.TestCase):
+    def test_mask_api_key_redacts_aiza_query_and_header(self):
+        secret = "AIzaSyFakeTestSecretKey1234567890"
+        self.assertEqual(agent.mask_api_key(f"Failed for {secret}"), "Failed for AIza***")
+        self.assertEqual(
+            agent.mask_api_key(f"POST https://generativelanguage.googleapis.com/v1beta/models/m:generateContent?key={secret}&alt=sse"),
+            "POST https://generativelanguage.googleapis.com/v1beta/models/m:generateContent?key=***&alt=sse",
+        )
+        self.assertEqual(
+            agent.mask_api_key(f"Header x-goog-api-key: {secret}"),
+            "Header x-goog-api-key: ***",
+        )
+        self.assertEqual(
+            agent.mask_api_key("Custom key custom-secret-token-999 failed", api_key="custom-secret-token-999"),
+            "Custom key *** failed",
+        )
+
+    def test_all_gemini_endpoints_send_header_not_url_key_and_mask_errors(self):
+        secret = "AIzaSyMockSecretKeyForHeaderTest98765"
+        seen: list[tuple[str, dict[str, str]]] = []
+        mode = {"behavior": "ok"}
+
+        class GeminiHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 0:
+                    _ = self.rfile.read(length)
+                hdrs = {str(k).lower(): str(v) for k, v in self.headers.items()}
+                seen.append((self.path, hdrs))
+
+                if mode["behavior"] == "error_echo":
+                    err_payload = json.dumps(
+                        {
+                            "error": {
+                                "code": 400,
+                                "message": f"API key not valid: {secret} at ?key={secret}",
+                            }
+                        }
+                    ).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_payload)))
+                    self.end_headers()
+                    self.wfile.write(err_payload)
+                    return
+
+                if ":streamGenerateContent" in self.path:
+                    reply_obj = {"reply": "Ок", "planSteps": [], "buildRecommended": False, "changes": []}
+                    ev = {"candidates": [{"content": {"parts": [{"text": json.dumps(reply_obj)}]}}]}
+                    sse = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+
+                if mode["behavior"] == "summary":
+                    body_obj = {"candidates": [{"content": {"parts": [{"text": json.dumps({"summaryMarkdown": "# Summary"})}]}}]}
+                else:
+                    body_obj = {"candidates": [{"content": {"parts": [{"text": "MCP ok"}]}}]}
+                raw = json.dumps(body_obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = _ThreadedHttpServer(("127.0.0.1", 0), GeminiHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}/v1beta"
+        old_proxies = {k: os.environ.pop(k) for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy") if k in os.environ}
+        try:
+            # 1. request_gemini_chat (keepalive SSE stream with alt=sse)
+            res_chat = agent.request_gemini_chat(
+                secret,
+                "gemini-4-hydrogen",
+                "TestProj",
+                "plan",
+                [],
+                "Привет",
+                False,
+                [],
+                endpoint_base=base,
+            )
+            self.assertEqual(res_chat["reply"], "Ок")
+            self.assertIn(":streamGenerateContent?alt=sse", seen[-1][0])
+            self.assertNotIn("key=", seen[-1][0])
+            self.assertEqual(seen[-1][1].get("x-goog-api-key"), secret)
+
+            # 2. request_gemini_mcp_loop
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                base_dir = root / "_agent"
+                proj_dir = root / "Proj"
+                base_dir.mkdir()
+                proj_dir.mkdir()
+                (proj_dir / "Test.uproject").write_text('{"FileVersion": 3, "Plugins": []}', encoding="utf-8")
+                res_mcp = agent.request_gemini_mcp_loop(
+                    secret,
+                    "gemini-4-hydrogen",
+                    "TestProj",
+                    proj_dir,
+                    base_dir,
+                    [],
+                    "Тест",
+                    False,
+                    endpoint_base=base,
+                    epic_mcp_enabled=False,
+                    bridge_channel_enabled=False,
+                )
+                self.assertEqual(res_mcp["reply"], "MCP ok")
+                self.assertIn(":generateContent", seen[-1][0])
+                self.assertNotIn("key=", seen[-1][0])
+                self.assertEqual(seen[-1][1].get("x-goog-api-key"), secret)
+
+                # 3. request_chat_summary
+                mode["behavior"] = "summary"
+                summary_md = agent.request_chat_summary(
+                    secret,
+                    "gemini-4-hydrogen",
+                    "TestProj",
+                    [{"role": "user", "mode": "plan", "text": "Hi"}],
+                    "",
+                    endpoint_base=base,
+                )
+                self.assertEqual(summary_md.strip(), "# Summary")
+                self.assertIn(":generateContent", seen[-1][0])
+                self.assertNotIn("key=", seen[-1][0])
+                self.assertEqual(seen[-1][1].get("x-goog-api-key"), secret)
+
+                # 4. Error responses mask API key in all 3 callers
+                mode["behavior"] = "error_echo"
+                for fn in (
+                    lambda: agent.request_gemini_chat(secret, "gemini-4-hydrogen", "TestProj", "plan", [], "Hi", False, [], endpoint_base=base),
+                    lambda: agent.request_gemini_mcp_loop(
+                        secret, "gemini-4-hydrogen", "TestProj", proj_dir, base_dir, [], "Hi", False,
+                        endpoint_base=base, epic_mcp_enabled=False, bridge_channel_enabled=False,
+                    ),
+                    lambda: agent.request_chat_summary(secret, "gemini-4-hydrogen", "TestProj", [{"role": "user", "text": "Hi"}], "", endpoint_base=base),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        fn()
+                    msg = str(ctx.exception)
+                    self.assertNotIn(secret, msg)
+                    self.assertIn("AIza***", msg)
+        finally:
+            os.environ.update(old_proxies)
+            agent._HTTP_KEEPALIVE_POOL.invalidate(base)
+            srv.shutdown()
+            srv.server_close()
+
+        # 5. _HttpKeepAlivePool URL validation masks key if ever present in URL
+        with self.assertRaises(ValueError) as url_ctx:
+            agent._HTTP_KEEPALIVE_POOL.request("GET", f"ftp://example.com/test?key={secret}")
+        self.assertNotIn(secret, str(url_ctx.exception))
+        self.assertIn("?key=***", str(url_ctx.exception))
 
 
 if __name__ == "__main__":
